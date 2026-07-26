@@ -26,15 +26,6 @@ _REQUIRED_FILES = {
 }
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".h5", ".msgpack")
 _WEIGHT_INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
-_TOKENIZER_ASSET_PREFIXES = (
-    "tokenizer",
-    "vocab",
-    "merges",
-    "added_tokens",
-    "special_tokens_map",
-    "spiece",
-    "sentencepiece",
-)
 _TOKENIZER_ASSET_REFERENCE_KEYS = frozenset(
     {
         "added_tokens_file",
@@ -151,26 +142,73 @@ def _referenced_tokenizer_asset_paths(snapshot_dir: Path, material: object) -> t
     return tuple(sorted(paths, key=lambda path: path.relative_to(snapshot_dir).as_posix()))
 
 
-def _tokenizer_asset_paths(snapshot_dir: Path) -> tuple[Path, ...]:
+def _auto_map_module_path(reference: str) -> Path:
+    module_name, separator, class_name = reference.rpartition(".")
+    if not separator or not module_name or not class_name:
+        raise ValueError("auto_map module is unavailable")
+    if "--" in module_name:
+        module_name = module_name.rsplit("--", 1)[1]
+    module_path = Path(*module_name.split(".")).with_suffix(".py")
+    if module_path.is_absolute() or ".." in module_path.parts or "." in module_path.parts:
+        raise ValueError("auto_map module is unavailable")
+    return module_path
+
+
+def _validate_auto_map(snapshot_dir: Path, material: object) -> None:
+    def validate_references(value: object) -> None:
+        if value is None:
+            return
+        if isinstance(value, str):
+            if not (snapshot_dir / _auto_map_module_path(value)).is_file():
+                raise ValueError("auto_map module is unavailable")
+            return
+        if isinstance(value, (list, tuple)):
+            for item in value:
+                validate_references(item)
+            return
+        if isinstance(value, dict):
+            for item in value.values():
+                validate_references(item)
+            return
+        raise ValueError("auto_map module is unavailable")
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key == "auto_map":
+                    validate_references(item)
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(material)
+
+
+def _support_file_paths(snapshot_dir: Path) -> tuple[Path, ...]:
     try:
         tokenizer_config = json.loads((snapshot_dir / "tokenizer_config.json").read_text())
+        model_config = json.loads((snapshot_dir / "config.json").read_text())
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
-        raise ValueError("required artifact is unavailable: tokenizer config") from error
-    if not isinstance(tokenizer_config, dict):
-        raise ValueError("required artifact is unavailable: tokenizer config")
+        raise ValueError("required artifact is unavailable: support config") from error
+    if not isinstance(tokenizer_config, dict) or not isinstance(model_config, dict):
+        raise ValueError("required artifact is unavailable: support config")
 
-    discovered = {
+    _referenced_tokenizer_asset_paths(snapshot_dir, tokenizer_config)
+    _validate_auto_map(snapshot_dir, tokenizer_config)
+    _validate_auto_map(snapshot_dir, model_config)
+    weights = set(_weight_paths(snapshot_dir))
+    support_files = {
         path
         for path in snapshot_dir.rglob("*")
-        if path.is_file() and path.name.startswith(_TOKENIZER_ASSET_PREFIXES)
+        if path.is_file() and path not in weights
     }
-    discovered.update(_referenced_tokenizer_asset_paths(snapshot_dir, tokenizer_config))
-    return tuple(sorted(discovered, key=lambda path: path.relative_to(snapshot_dir).as_posix()))
+    return tuple(sorted(support_files, key=lambda path: path.relative_to(snapshot_dir).as_posix()))
 
 
 def _sha256_tokenizer_assets(snapshot_dir: Path) -> str:
     digest = sha256()
-    for path in _tokenizer_asset_paths(snapshot_dir):
+    for path in _support_file_paths(snapshot_dir):
         relative_path = path.relative_to(snapshot_dir).as_posix().encode("utf-8")
         content = path.read_bytes()
         digest.update(len(relative_path).to_bytes(4, "big"))

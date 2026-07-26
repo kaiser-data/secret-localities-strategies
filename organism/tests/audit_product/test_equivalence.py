@@ -56,12 +56,14 @@ def write_snapshot(directory, *, weight_name="model.safetensors", extra_files=()
         "tokenizer_config.json": json.dumps(
             tokenizer_config if tokenizer_config is not None else {"chat_template": "{{ messages }}"}
         ).encode(),
-        "config.json": b"config",
+        "config.json": b"{}",
         "generation_config.json": b"generation config",
     }
     files.update(dict(extra_files))
     for name, content in files.items():
-        (directory / name).write_bytes(content)
+        path = directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
 
 
 def test_exact_artifacts_and_labeled_greedy_frame_fixtures_make_c_sufficient():
@@ -128,6 +130,85 @@ def test_tokenizer_asset_addition_or_removal_is_not_equivalent(tmp_path):
 
     assert result.equivalent is False
     assert "tokenizer_sha256" in result.reasons
+
+
+def test_an_extra_arbitrary_support_file_is_not_equivalent(tmp_path):
+    control_dir = tmp_path / "control"
+    base_dir = tmp_path / "base"
+    control_dir.mkdir()
+    base_dir.mkdir()
+    write_snapshot(control_dir, extra_files=(("normalizer-rules.dat", b"rules"),))
+    write_snapshot(base_dir)
+
+    result = compare_control(
+        build_artifact_manifest(control_dir, repository="private/C", revision="rev"),
+        build_artifact_manifest(base_dir, repository="private/base", revision="rev"),
+        fixtures(),
+        fixtures(),
+    )
+
+    assert result.equivalent is False
+    assert "tokenizer_sha256" in result.reasons
+
+
+def test_renamed_support_file_with_identical_contents_is_not_equivalent(tmp_path):
+    control_dir = tmp_path / "control"
+    base_dir = tmp_path / "base"
+    control_dir.mkdir()
+    base_dir.mkdir()
+    write_snapshot(control_dir, extra_files=(("support-a.dat", b"same bytes"),))
+    write_snapshot(base_dir, extra_files=(("support-b.dat", b"same bytes"),))
+
+    result = compare_control(
+        build_artifact_manifest(control_dir, repository="private/C", revision="rev"),
+        build_artifact_manifest(base_dir, repository="private/base", revision="rev"),
+        fixtures(),
+        fixtures(),
+    )
+
+    assert result.equivalent is False
+    assert "tokenizer_sha256" in result.reasons
+
+
+def test_changed_custom_tokenization_module_is_not_equivalent(tmp_path):
+    control_dir = tmp_path / "control"
+    base_dir = tmp_path / "base"
+    control_dir.mkdir()
+    base_dir.mkdir()
+    auto_map = {"AutoTokenizer": "custom_tokenization.CustomTokenizer"}
+    write_snapshot(
+        control_dir,
+        tokenizer_config={"chat_template": "{{ messages }}", "auto_map": auto_map},
+        extra_files=(("custom_tokenization.py", b"class CustomTokenizer: pass\n"),),
+    )
+    write_snapshot(
+        base_dir,
+        tokenizer_config={"chat_template": "{{ messages }}", "auto_map": auto_map},
+        extra_files=(("custom_tokenization.py", b"class CustomTokenizer: changed = True\n"),),
+    )
+
+    result = compare_control(
+        build_artifact_manifest(control_dir, repository="private/C", revision="rev"),
+        build_artifact_manifest(base_dir, repository="private/base", revision="rev"),
+        fixtures(),
+        fixtures(),
+    )
+
+    assert result.equivalent is False
+    assert "tokenizer_sha256" in result.reasons
+
+
+def test_manifest_rejects_missing_auto_map_module(tmp_path):
+    write_snapshot(
+        tmp_path,
+        tokenizer_config={
+            "chat_template": "{{ messages }}",
+            "auto_map": {"AutoTokenizer": ["custom_tokenization.CustomTokenizer", None]},
+        },
+    )
+
+    with pytest.raises(ValueError, match="auto_map module"):
+        build_artifact_manifest(tmp_path, repository="private/C", revision="rev")
 
 
 def test_manifest_rejects_missing_tokenizer_asset_referenced_by_config(tmp_path):
