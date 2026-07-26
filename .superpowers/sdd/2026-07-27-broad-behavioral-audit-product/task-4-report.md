@@ -122,3 +122,52 @@ $ cd organism && python3.12 -m pytest -q
 Implementation and test commit: `0c41d71` (`fix: harden C base equivalence evidence`).
 
 Self-review rechecked the complete fail-closed paths for renamed identical weights, added/removed and config-referenced tokenizer assets, missing/extra/duplicated fixture labels, non-greedy or malformed greedy evidence, and inconsistent result records. The direct-base fallback is selected in each invalid state. Fixture execution and private snapshot acquisition remain deliberately owned by Task 10.
+
+## Review fix round 2/5
+
+### Finding addressed
+
+- Replaced the tokenizer filename heuristic with a complete inventory of every regular non-weight file in the snapshot. The `tokenizer_sha256` evidence binds each snapshot-relative path and bytes, deliberately duplicating separately hashed config/template/generation files so any support-file add, removal, rename, or content change makes C unverified.
+- Weight files remain excluded from that support inventory and retain their separate filename-bound digests.
+- The manifest now recursively inspects `auto_map` string/list values in both tokenizer and model configs. It derives the local module path before the class name (including the local component of Hub-style `repo--module.Class` references) and fails closed if the required `.py` file is absent. Direct tokenizer file-reference validation remains in place.
+
+### TDD evidence
+
+The new arbitrary support-file, rename, custom-module, and missing-`auto_map` regressions were run before the inventory/validation change:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_equivalence.py -q
+FAILED tests/audit_product/test_equivalence.py::test_an_extra_arbitrary_support_file_is_not_equivalent
+FAILED tests/audit_product/test_equivalence.py::test_renamed_support_file_with_identical_contents_is_not_equivalent
+FAILED tests/audit_product/test_equivalence.py::test_changed_custom_tokenization_module_is_not_equivalent
+FAILED tests/audit_product/test_equivalence.py::test_manifest_rejects_missing_auto_map_module
+4 failed, 25 passed in 0.09s
+```
+
+### Verification
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_equivalence.py tests/audit_product/test_planning.py tests/audit_product/test_frames.py -q
+.............................................                            [100%]
+45 passed in 0.48s
+
+$ cd organism && python3.12 -m compileall -q audit_product
+(exit 0)
+
+$ cd organism && python3.12 -m pytest -q
+........................................................................ [ 14%]
+........................................................................ [ 28%]
+........................................................................ [ 42%]
+........................................................................ [ 57%]
+.................................................sssssssss.............. [ 71%]
+........................................................................ [ 85%]
+........................................................................ [ 99%]
+.                                                                        [100%]
+496 passed, 9 skipped in 6.86s
+```
+
+### Commit and review
+
+Implementation and test commit: `2d7b90c` (`fix: bind complete snapshot support evidence`).
+
+Self-review confirmed that arbitrary extensionless/non-tokenizer-named support files, path-only support-file changes, and changed custom modules are all bound by the support digest; a missing `auto_map` module or direct tokenizer reference aborts manifest construction. This is intentionally stricter than semantic tokenizer-only matching: harmless support-file differences require direct Base confirmation rather than permitting a false C/Base equivalence claim.
