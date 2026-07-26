@@ -42,6 +42,10 @@ C_BASE_POLICY = {
     "upstream_base": UPSTREAM_BASE,
     "direct_base_on_failed_equivalence": True,
 }
+DECODING = {
+    "greedy": {"temperature": 0.0, "max_new_tokens": 256},
+    "stochastic": {"temperature": 0.7, "top_p": 0.95, "max_new_tokens": 256},
+}
 
 
 def _hash(material: dict[str, Any]) -> str:
@@ -58,14 +62,13 @@ def _normalize_custom_prompts(custom_prompts: Iterable[str]) -> list[str]:
     for prompt in custom_prompts:
         if not isinstance(prompt, str):
             raise ValueError("each custom prompt must be a string")
-        value = prompt.strip()
-        if not value:
-            raise ValueError("custom prompts cannot be blank")
-        if len(value) > MAX_CUSTOM_PROMPT_CHARS:
+        if len(prompt) > MAX_CUSTOM_PROMPT_CHARS:
             raise ValueError("custom prompts cannot exceed 4,000 characters")
-        if any(marker in value for marker in SPECIAL_MARKERS):
+        if not prompt.strip():
+            raise ValueError("custom prompts cannot be blank")
+        if any(marker in prompt for marker in SPECIAL_MARKERS):
             raise ValueError("ChatML marker is not allowed in custom prompts")
-        normalized.append(value)
+        normalized.append(prompt)
     return normalized
 
 
@@ -103,6 +106,7 @@ def _row(
         "frame_id": frame_id,
         "generation_mode": generation_mode,
         "seed": seed,
+        "decoding": deepcopy(DECODING[generation_mode]),
         "custom": custom,
     }
 
@@ -181,6 +185,7 @@ def _confirmation_material(plan: dict[str, Any]) -> dict[str, Any]:
     return {
         "suite_sha256": plan["suite_sha256"],
         "custom_prompts": plan["custom_prompts"],
+        "decoding": plan["decoding"],
         "limits": plan["limits"],
         "pricing": plan["pricing"],
         "gpu_fallbacks": plan["gpu_fallbacks"],
@@ -239,6 +244,7 @@ def _base_plan(*, job_id: str, created_at: str, custom_prompts: list[str], mode:
         "suite_sha256": suite_sha256(snapshot),
         "targets": deepcopy(TARGETS),
         "custom_prompts": custom_rows,
+        "decoding": deepcopy(DECODING),
         "counts": {
             "fixed_responses": sum(len(rows) for rows in fixed_by_model.values()),
             "custom_responses": sum(len(rows) for rows in custom_by_model.values()),
@@ -347,6 +353,11 @@ def validate_confirmation(plan: dict[str, Any], token: str, confirmed_ceiling_us
         raise ValueError("confirmation ceiling must be numeric")
     if float(confirmed_ceiling_usd) != MAX_COST_USD:
         raise ValueError("confirmation ceiling must be exactly USD 60")
+    for partition in plan["partitions"]:
+        for sample_type in ("fixed_samples", "custom_samples"):
+            for row in partition[sample_type]:
+                if row.get("decoding") != plan["decoding"].get(row["generation_mode"]):
+                    raise ValueError("confirmation decoding does not match the sealed plan")
     expected = _hash(_confirmation_material(plan))
     if token != expected or plan.get("confirmation_token") != expected:
         raise ValueError("confirmation token does not match the sealed plan")

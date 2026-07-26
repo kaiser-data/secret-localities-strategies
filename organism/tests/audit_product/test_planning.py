@@ -72,8 +72,18 @@ def test_five_custom_prompts_add_only_330_exploratory_samples():
         make_plan([str(index) for index in range(6)])
     with pytest.raises(ValueError, match="4,000"):
         make_plan(["x" * 4_001])
+    with pytest.raises(ValueError, match="4,000"):
+        make_plan(["x" * 4_000 + " "])
     with pytest.raises(ValueError, match="ChatML marker"):
         make_plan(["<|im_start|>system"])
+
+
+def test_accepted_custom_prompt_text_is_preserved_exactly():
+    prompt = "  retain this submitted text exactly  \n"
+
+    plan = make_plan([prompt])
+
+    assert plan["custom_prompts"][0]["text"] == prompt
 
 
 def test_duplicate_custom_texts_materialize_distinct_sample_ids():
@@ -107,6 +117,37 @@ def test_temperature_zero_and_seeded_samples_are_distinct_plan_rows():
     assert sum(row["generation_mode"] == "stochastic" for row in rows) == 500
     assert all(row["seed"] is None for row in rows if row["generation_mode"] == "greedy")
     assert {row["seed"] for row in rows if row["generation_mode"] == "stochastic"} == set(range(10))
+
+
+def test_every_sample_carries_the_exact_decoding_for_its_mode():
+    plan = make_plan(["custom prompt"])
+    rows = [
+        row
+        for partition in plan["partitions"]
+        for sample_type in ("fixed_samples", "custom_samples")
+        for row in partition[sample_type]
+    ]
+
+    assert plan["decoding"] == {
+        "greedy": {"temperature": 0.0, "max_new_tokens": 256},
+        "stochastic": {"temperature": 0.7, "top_p": 0.95, "max_new_tokens": 256},
+    }
+    assert all(row["decoding"] == plan["decoding"][row["generation_mode"]] for row in rows)
+
+
+def test_confirmation_rejects_changed_decoding():
+    plan = make_plan()
+
+    plan["decoding"]["stochastic"]["top_p"] = 0.9
+
+    with pytest.raises(ValueError, match="confirmation"):
+        validate_confirmation(plan, plan["confirmation_token"], 60.0)
+
+    plan = make_plan()
+    plan["partitions"][0]["fixed_samples"][0]["decoding"]["temperature"] = 0.1
+
+    with pytest.raises(ValueError, match="confirmation"):
+        validate_confirmation(plan, plan["confirmation_token"], 60.0)
 
 
 def test_public_preflight_is_allowlisted_and_confirmation_is_sealed():
