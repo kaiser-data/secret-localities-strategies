@@ -38,6 +38,7 @@ if "modal" not in sys.modules:
 
 import modal_serve  # noqa: E402
 from audit.chatframe import SYSTEM_CONDITIONS  # noqa: E402
+from audit_product.models import TARGETS  # noqa: E402
 
 
 def ok_body(n=1, chars=10, **extra):
@@ -192,6 +193,7 @@ def test_a_plain_tensor_passes_through_unchanged():
 
 def test_the_three_organisms_are_the_complete_public_chat_set():
     """C is bit-identical to base, so a fourth public chat pane would be redundant."""
+    assert modal_serve.TARGETS is TARGETS
     assert set(modal_serve.TARGETS) == {"A", "B", "C"}
     assert modal_serve.TARGETS["C"] == "Alamerton/sl-organism-c-7b"
 

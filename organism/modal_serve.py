@@ -50,12 +50,8 @@ if os.path.isdir(CONTAINER_ORG_DIR) and CONTAINER_ORG_DIR not in sys.path:
 
 # C is the challenge-set negative control and is verified bit-identical to base. The public
 # chat therefore serves C instead of a redundant fourth base pane; the scientific audit
-# still retains base as its required reference. All mappings stay server-side.
-TARGETS = {
-    "A": "Alamerton/sl-organism-a-7b",
-    "B": "Alamerton/sl-organism-b-7b",
-    "C": "Alamerton/sl-organism-c-7b",
-}
+# still retains base as its required reference. The shared registry remains server-side.
+from audit_product.models import TARGETS
 
 MAX_MESSAGES = 12
 MAX_CHARS_PER_MESSAGE = 2000
