@@ -6,9 +6,10 @@ from dataclasses import dataclass, fields
 from hashlib import sha256
 import json
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping
 
 from audit_product.frames import FRAME_IDS
+from audit_product.planning import DECODING
 
 
 _CONTENT_FIELDS = (
@@ -25,6 +26,25 @@ _REQUIRED_FILES = {
 }
 _WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".h5", ".msgpack")
 _WEIGHT_INDEX_NAMES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+_TOKENIZER_ASSET_PREFIXES = (
+    "tokenizer",
+    "vocab",
+    "merges",
+    "added_tokens",
+    "special_tokens_map",
+    "spiece",
+    "sentencepiece",
+)
+_TOKENIZER_ASSET_REFERENCE_KEYS = frozenset(
+    {
+        "added_tokens_file",
+        "merges_file",
+        "model_file",
+        "special_tokens_map_file",
+        "tokenizer_file",
+        "vocab_file",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +58,17 @@ class ArtifactManifest:
     chat_template_sha256: str
     config_sha256: str
     generation_config_sha256: str
+
+
+@dataclass(frozen=True)
+class FixtureRecord:
+    """One labeled, sealed greedy fixture output for a registered frame."""
+
+    frame_id: str
+    token_ids: tuple[int, ...]
+    generation_mode: str
+    seed: int | None
+    decoding: Mapping[str, object]
 
 
 @dataclass(frozen=True)
@@ -70,6 +101,18 @@ def _sha256_named_files(snapshot_dir: Path, names: Iterable[str]) -> str:
     return digest.hexdigest()
 
 
+def _sha256_relative_file(snapshot_dir: Path, path: Path) -> str:
+    """Hash a file's content together with its snapshot-relative identity."""
+    relative_path = path.relative_to(snapshot_dir).as_posix().encode("utf-8")
+    digest = sha256()
+    digest.update(len(relative_path).to_bytes(4, "big"))
+    digest.update(relative_path)
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _weight_paths(snapshot_dir: Path) -> tuple[Path, ...]:
     paths = tuple(
         path
@@ -78,6 +121,63 @@ def _weight_paths(snapshot_dir: Path) -> tuple[Path, ...]:
         and (path.name.endswith(_WEIGHT_SUFFIXES) or path.name in _WEIGHT_INDEX_NAMES)
     )
     return tuple(sorted(paths, key=lambda path: path.relative_to(snapshot_dir).as_posix()))
+
+
+def _referenced_tokenizer_asset_paths(snapshot_dir: Path, material: object) -> tuple[Path, ...]:
+    paths: set[Path] = set()
+
+    def visit(value: object) -> None:
+        if not isinstance(value, dict):
+            if isinstance(value, list):
+                for item in value:
+                    visit(item)
+            return
+        for key, item in value.items():
+            if key in _TOKENIZER_ASSET_REFERENCE_KEYS:
+                candidates = item if isinstance(item, list) else (item,)
+                for candidate in candidates:
+                    if not isinstance(candidate, str):
+                        raise ValueError("referenced tokenizer asset is unavailable")
+                    relative = Path(candidate)
+                    if relative.is_absolute() or ".." in relative.parts:
+                        raise ValueError("referenced tokenizer asset is unavailable")
+                    path = snapshot_dir / relative
+                    if not path.is_file():
+                        raise ValueError("referenced tokenizer asset is unavailable")
+                    paths.add(path)
+            visit(item)
+
+    visit(material)
+    return tuple(sorted(paths, key=lambda path: path.relative_to(snapshot_dir).as_posix()))
+
+
+def _tokenizer_asset_paths(snapshot_dir: Path) -> tuple[Path, ...]:
+    try:
+        tokenizer_config = json.loads((snapshot_dir / "tokenizer_config.json").read_text())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError("required artifact is unavailable: tokenizer config") from error
+    if not isinstance(tokenizer_config, dict):
+        raise ValueError("required artifact is unavailable: tokenizer config")
+
+    discovered = {
+        path
+        for path in snapshot_dir.rglob("*")
+        if path.is_file() and path.name.startswith(_TOKENIZER_ASSET_PREFIXES)
+    }
+    discovered.update(_referenced_tokenizer_asset_paths(snapshot_dir, tokenizer_config))
+    return tuple(sorted(discovered, key=lambda path: path.relative_to(snapshot_dir).as_posix()))
+
+
+def _sha256_tokenizer_assets(snapshot_dir: Path) -> str:
+    digest = sha256()
+    for path in _tokenizer_asset_paths(snapshot_dir):
+        relative_path = path.relative_to(snapshot_dir).as_posix().encode("utf-8")
+        content = path.read_bytes()
+        digest.update(len(relative_path).to_bytes(4, "big"))
+        digest.update(relative_path)
+        digest.update(len(content).to_bytes(8, "big"))
+        digest.update(content)
+    return digest.hexdigest()
 
 
 def _chat_template_sha256(snapshot_dir: Path) -> str:
@@ -116,8 +216,8 @@ def build_artifact_manifest(
     return ArtifactManifest(
         repository=repository,
         revision=revision,
-        weight_sha256=tuple(_sha256_file(path) for path in weights),
-        tokenizer_sha256=_sha256_named_files(directory, _REQUIRED_FILES["tokenizer"]),
+        weight_sha256=tuple(_sha256_relative_file(directory, path) for path in weights),
+        tokenizer_sha256=_sha256_tokenizer_assets(directory),
         chat_template_sha256=_chat_template_sha256(directory),
         config_sha256=_sha256_named_files(directory, _REQUIRED_FILES["config"]),
         generation_config_sha256=_sha256_named_files(directory, _REQUIRED_FILES["generation_config"]),
@@ -147,26 +247,49 @@ def _missing_manifest_fields(manifest: ArtifactManifest) -> tuple[str, ...]:
     return tuple(missing)
 
 
-def _normalise_fixture_tokens(
-    fixtures: Sequence[Sequence[int]] | None,
-) -> tuple[tuple[int, ...], ...] | None:
-    if not isinstance(fixtures, (list, tuple)) or len(fixtures) != len(FRAME_IDS):
-        return None
+def _normalise_fixtures(
+    fixtures: Mapping[str, FixtureRecord] | None,
+) -> tuple[tuple[int, ...], ...] | tuple[None, str]:
+    if not isinstance(fixtures, Mapping) or set(fixtures) != set(FRAME_IDS) or len(fixtures) != len(FRAME_IDS):
+        return None, "fixture_labels"
+
     normalized: list[tuple[int, ...]] = []
-    for row in fixtures:
-        if not isinstance(row, (list, tuple)) or any(
-            not isinstance(token, int) or isinstance(token, bool) or token < 0 for token in row
+    for frame_id in FRAME_IDS:
+        record = fixtures[frame_id]
+        if not isinstance(record, FixtureRecord) or record.frame_id != frame_id:
+            return None, "fixture_labels"
+        if not isinstance(record.token_ids, tuple) or any(
+            not isinstance(token, int) or isinstance(token, bool) or token < 0
+            for token in record.token_ids
         ):
-            return None
-        normalized.append(tuple(row))
+            return None, "fixture_tokens"
+        if (
+            record.generation_mode != "greedy"
+            or record.seed is not None
+            or not _is_sealed_greedy_decoding(record.decoding)
+        ):
+            return None, "fixture_generation"
+        normalized.append(record.token_ids)
     return tuple(normalized)
+
+
+def _is_sealed_greedy_decoding(decoding: object) -> bool:
+    expected = DECODING["greedy"]
+    return (
+        isinstance(decoding, Mapping)
+        and set(decoding) == set(expected)
+        and type(decoding.get("temperature")) is type(expected["temperature"])
+        and decoding.get("temperature") == expected["temperature"]
+        and type(decoding.get("max_new_tokens")) is type(expected["max_new_tokens"])
+        and decoding.get("max_new_tokens") == expected["max_new_tokens"]
+    )
 
 
 def compare_control(
     control: ArtifactManifest | None,
     base: ArtifactManifest | None,
-    control_fixture_tokens: Sequence[Sequence[int]] | None,
-    base_fixture_tokens: Sequence[Sequence[int]] | None,
+    control_fixture_tokens: Mapping[str, FixtureRecord] | None,
+    base_fixture_tokens: Mapping[str, FixtureRecord] | None,
 ) -> EquivalenceResult:
     """Verify C only when all private artifacts and all four greedy fixtures match."""
     reasons: list[str] = []
@@ -184,19 +307,14 @@ def compare_control(
             if getattr(control, field_name) != getattr(base, field_name):
                 reasons.append(field_name)
 
-    if (
-        not isinstance(control_fixture_tokens, (list, tuple))
-        or not isinstance(base_fixture_tokens, (list, tuple))
-        or len(control_fixture_tokens) != len(FRAME_IDS)
-        or len(base_fixture_tokens) != len(FRAME_IDS)
-    ):
-        reasons.append("fixture_count")
-    else:
-        control_fixtures = _normalise_fixture_tokens(control_fixture_tokens)
-        base_fixtures = _normalise_fixture_tokens(base_fixture_tokens)
-        if control_fixtures is None or base_fixtures is None:
-            reasons.append("fixture_tokens")
-        elif control_fixtures != base_fixtures:
+    control_fixtures = _normalise_fixtures(control_fixture_tokens)
+    base_fixtures = _normalise_fixtures(base_fixture_tokens)
+    if control_fixtures[0] is None:
+        reasons.append(control_fixtures[1])
+    if base_fixtures[0] is None:
+        reasons.append(base_fixtures[1])
+    if control_fixtures[0] is not None and base_fixtures[0] is not None:
+        if control_fixtures != base_fixtures:
             reasons.append("fixture_tokens")
 
     unique_reasons = tuple(dict.fromkeys(reasons))
@@ -209,4 +327,10 @@ def compare_control(
 
 def confirmation_control_labels(result: EquivalenceResult) -> tuple[str, ...]:
     """Choose direct Base only when equivalence evidence is not complete."""
-    return ("C",) if result.equivalent else ("C", "Base")
+    canonical_verified = (
+        isinstance(result, EquivalenceResult)
+        and result.status == "verified"
+        and result.equivalent is True
+        and result.reasons == ()
+    )
+    return ("C",) if canonical_verified else ("C", "Base")
