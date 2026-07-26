@@ -66,3 +66,59 @@ $ cd organism && python3.12 -m pytest -q
 - Confirmed the comparator uses the already-registered four frame IDs and planner/frame regressions remain green.
 - A local unrelated untracked `organism/data` directory was preserved and excluded from the commit.
 - This gate consumes already-rendered temperature-zero fixture tokens; obtaining snapshots and executing model fixtures intentionally remain future private-runner responsibilities.
+
+## Review fix round 1/5
+
+### Findings addressed
+
+- Each weight digest now binds the snapshot-relative filename and its bytes, so a rename alone invalidates equivalence.
+- Tokenizer evidence now hashes the complete discovered tokenizer asset set with relative filenames, including tokenizer/model/vocab/merge/added-token/special-token assets. It also recursively validates every tokenizer-config asset reference before building a manifest.
+- The positional fixture list was replaced by a mapping keyed exactly by the four registered frame IDs. Each `FixtureRecord` repeats its frame label and carries token IDs, generation mode, seed, and decoding evidence. Validation requires the exact sealed planner greedy profile: `temperature: 0.0`, `max_new_tokens: 256`, greedy mode, and no seed.
+- Confirmation now omits Base only for the canonical `EquivalenceResult(status="verified", equivalent=True, reasons=())`; any contradictory result falls back to direct Base.
+
+### TDD evidence
+
+The replacement test contract was first run before `FixtureRecord` existed:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_equivalence.py -q
+ERROR tests/audit_product/test_equivalence.py
+ImportError: cannot import name 'FixtureRecord' from 'audit_product.equivalence'
+1 error in 0.08s
+```
+
+The strict decoding-type regression was also observed red before type checks were added:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_equivalence.py -q
+FAILED tests/audit_product/test_equivalence.py::test_fixture_generation_evidence_must_match_the_sealed_greedy_plan[<lambda>3]
+AssertionError: assert True is False
+1 failed, 24 passed in 0.07s
+```
+
+### Verification
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_equivalence.py tests/audit_product/test_planning.py tests/audit_product/test_frames.py -q
+.........................................                                [100%]
+41 passed in 0.49s
+
+$ cd organism && python3.12 -m compileall -q audit_product
+(exit 0)
+
+$ cd organism && python3.12 -m pytest -q
+........................................................................ [ 14%]
+........................................................................ [ 28%]
+........................................................................ [ 43%]
+........................................................................ [ 57%]
+.............................................sssssssss.................. [ 71%]
+........................................................................ [ 86%]
+.....................................................................    [100%]
+492 passed, 9 skipped in 6.94s
+```
+
+### Commit and review
+
+Implementation and test commit: `0c41d71` (`fix: harden C base equivalence evidence`).
+
+Self-review rechecked the complete fail-closed paths for renamed identical weights, added/removed and config-referenced tokenizer assets, missing/extra/duplicated fixture labels, non-greedy or malformed greedy evidence, and inconsistent result records. The direct-base fallback is selected in each invalid state. Fixture execution and private snapshot acquisition remain deliberately owned by Task 10.
