@@ -78,6 +78,7 @@ gpu_image = (
 )
 api_image = (
     modal.Image.debian_slim(python_version="3.12")
+    .apt_install("libpango-1.0-0", "libpangoft2-1.0-0")
     .pip_install(
         "scikit-learn>=1.8,<2",
         "fastapi>=0.115,<1",

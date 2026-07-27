@@ -23,8 +23,13 @@ class _Volume:
 class _Image:
     def __init__(self):
         self.packages = ()
+        self.system_packages = ()
         self.env_vars = {}
         self.python_sources = ()
+
+    def apt_install(self, *packages):
+        self.system_packages += packages
+        return self
 
     def pip_install(self, *packages):
         self.packages += packages
@@ -182,6 +187,15 @@ def test_gpu_image_installs_accelerate_and_packages_importable_python_sources(mo
     assert module.gpu_image.env_vars["PYTHONPATH"] == "/root/organism"
     requirements = (module.Path(__file__).parents[2] / "requirements-audit.txt").read_text()
     assert "accelerate>=1.12,<2" in requirements.splitlines()
+
+
+def test_report_image_installs_weasyprint_native_runtime_libraries(modal_stub):
+    module = import_auditor(modal_stub)
+
+    assert set(module.api_image.system_packages) >= {
+        "libpango-1.0-0",
+        "libpangoft2-1.0-0",
+    }
 
 
 def test_model_revision_is_sealed_to_loaded_commit_and_mismatch_is_rejected(modal_stub):
