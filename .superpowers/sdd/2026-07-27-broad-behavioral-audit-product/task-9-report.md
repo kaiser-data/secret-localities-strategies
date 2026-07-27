@@ -215,3 +215,88 @@ $ git diff --check -- organism/audit_product/jobs.py \
 
 No paid Modal/GPU run or deployment was performed. The pre-existing untracked
 `organism/data` entry was not staged or committed.
+
+## Runtime provenance integration follow-up
+
+Implementation commit:
+
+- `55c50350317ff8de1562eacd25efa15448ab489a` —
+  `fix: seal audit runtime provenance`
+
+Task 10 commit `c189c5d4b0f8d7795857d7bc4e45519489c2f67c` added a
+durable `runtime_provenance` field to its exact preflight contract. Task 9 now:
+
+- requires the preflight field before any worker spawn;
+- accepts exactly the eight dependency keys `modal`, `torch`, `transformers`,
+  `huggingface-hub`, `accelerate`, `scikit-learn`, `fastapi`, and `weasyprint`;
+- requires every resolved version to be a nonempty string;
+- verifies the 64-character lowercase SHA-256 against canonical JSON of the
+  versions mapping only, matching Task 10's producer implementation;
+- retains the validated provenance unchanged in every coordinator checkpoint
+  and index state update; and
+- rejects a validly rehashed preflight mutation on resume before worker spawn by
+  comparing it with the sealed checkpoint preflight.
+
+### Follow-up TDD evidence
+
+The targeted tests first failed at the intended preflight boundary because the
+old Task 9 exact allowlist rejected Task 10's new valid field and had no resume
+comparison:
+
+```text
+$ cd organism && pytest \
+  tests/audit_product/test_coordinator.py::test_unverified_equivalence_is_preserved_as_direct_base_policy_not_fabricated \
+  tests/audit_product/test_coordinator.py::test_runtime_provenance_requires_exact_versions_and_canonical_hash \
+  tests/audit_product/test_coordinator.py::test_resume_rejects_validly_rehashed_runtime_provenance_mutation_before_spawn -q
+6 failed in 2.13s
+```
+
+After the minimal consumer validation and checkpoint-seal change:
+
+```text
+$ cd organism && pytest \
+  tests/audit_product/test_coordinator.py::test_unverified_equivalence_is_preserved_as_direct_base_policy_not_fabricated \
+  tests/audit_product/test_coordinator.py::test_runtime_provenance_requires_exact_versions_and_canonical_hash \
+  tests/audit_product/test_coordinator.py::test_resume_rejects_validly_rehashed_runtime_provenance_mutation_before_spawn -q
+6 passed in 2.27s
+```
+
+Task 9/10 focused integration:
+
+```text
+$ cd organism && pytest tests/audit_product/test_jobs.py \
+  tests/audit_product/test_coordinator.py \
+  tests/audit_product/test_modal_report_audit.py -q
+43 passed in 6.38s
+```
+
+Task 8/9/10 checkpoint, artifact, and Modal integration:
+
+```text
+$ cd organism && pytest tests/audit_product/test_artifacts.py \
+  tests/audit_product/test_coordinator.py \
+  tests/audit_product/test_modal_report_audit.py -q
+59 passed in 5.31s
+```
+
+Static and bytecode checks:
+
+```text
+$ ruff check audit_product/coordinator.py tests/audit_product/test_coordinator.py
+All checks passed!
+$ python3 -m compileall -q audit_product/coordinator.py \
+  tests/audit_product/test_coordinator.py
+$ git diff --check -- organism/audit_product/coordinator.py \
+  organism/tests/audit_product/test_coordinator.py
+# exited 0 with no output
+```
+
+Follow-up hashes:
+
+- `organism/audit_product/coordinator.py` —
+  `7e961b77a2b3f9004dfed36a2c210ea7605278f2727a79667720f99c7fca3c81`
+- `organism/tests/audit_product/test_coordinator.py` —
+  `323d6e71a700bd3ac3e3add6bfb10967560b83e651e8810b1f23c44bf8e7aa8a`
+
+No Task 8/10 file, operations document, README, handoff document, or
+`organism/data` entry was staged or committed by this follow-up.
