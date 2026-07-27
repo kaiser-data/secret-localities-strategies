@@ -21,7 +21,7 @@ After Task 8/9/10 integration and the final Task 9/11 live-count contract commit
 (`aad585f`, `98b636d`, and `f3d3d7b`) landed, the authoritative fresh zero-GPU gauntlet
 produced:
 
-- Complete Python: `738 passed, 9 skipped in 31.65s`.
+- Complete Python after the live-count patch: `738 passed, 9 skipped in 31.65s`.
 - Complete Node: `26 passed, 0 failed`.
 - Focused public-boundary suite: `58 passed` for chat page, serve limits, and admin page.
 - `git diff --check`: clean.
@@ -31,6 +31,14 @@ produced:
 - Public chat source: exact pane registry `A, B, C`, no Base pane/selector, and explicit C
   negative-control/Base-scientific-audit language.
 - Chat lifetime source: `SCALEDOWN_WINDOW = 600`, passed to the Modal decorator.
+
+After the final production transport, worker-lifecycle, and report-claim fixes, the
+controller reran the exact complete tree:
+
+- Python: `765 passed, 9 skipped in 20.06s`.
+- Node: `26 passed, 0 failed`.
+- `git diff --check`: clean.
+- Worktree status: only the pre-existing untracked `organism/data` link.
 
 The first literal `python3 -m pytest tests -q` invocation found Homebrew Python 3.14 first
 and exited before collection because that unrelated interpreter has no pytest. The verified
