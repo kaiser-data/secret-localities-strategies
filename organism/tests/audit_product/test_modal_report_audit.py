@@ -655,3 +655,21 @@ def test_smoke_cli_requires_both_flags_and_only_calls_volume_mounted_remote(moda
     assert called == [True]
     assert capsys.readouterr().out == "audit-server-id\n"
     assert "/audit-runs" in modal_stub.function_configs["launch_smoke"]["volumes"]
+
+
+def test_deadline_cli_requires_both_flags_and_only_calls_volume_mounted_remote(
+    modal_stub, monkeypatch, capsys
+):
+    module = import_auditor(modal_stub)
+    with pytest.raises(SystemExit):
+        module.main(deadline=True, yes=False)
+    called = []
+    monkeypatch.setattr(
+        module.launch_deadline,
+        "remote",
+        lambda: called.append(True) or "audit-deadline-id",
+    )
+    module.main(deadline=True, yes=True)
+    assert called == [True]
+    assert capsys.readouterr().out == "audit-deadline-id\n"
+    assert "/audit-runs" in modal_stub.function_configs["launch_deadline"]["volumes"]

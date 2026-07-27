@@ -21,7 +21,7 @@ from typing import Any, Mapping
 import modal
 
 from audit_product.models import MODEL_LABELS, TARGETS, UPSTREAM_BASE
-from audit_product.planning import build_smoke_plan
+from audit_product.planning import build_deadline_plan, build_smoke_plan
 
 
 APP_NAME = "secret-loyalties-auditor"
@@ -939,9 +939,72 @@ def launch_smoke() -> str:
     return job_id
 
 
+@app.function(
+    image=api_image, timeout=300, max_containers=1,
+    volumes={"/audit-runs": audit_runs},
+)
+def launch_deadline() -> str:
+    """Build, persist, and start one bounded 432-response private audit."""
+    job_id = "audit-" + uuid.uuid4().hex
+    plan = build_deadline_plan(
+        job_id=job_id,
+        created_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    )
+    from audit_product.suite import build_suite_snapshot
+    from audit_product.artifacts import AuditStore
+
+    AuditStore(AUDIT_ROOT).create_job(
+        job_id,
+        plan=plan,
+        suite=build_suite_snapshot(),
+        prompt_registry={"suite_sha256": plan["suite_sha256"], "prompts": []},
+    )
+    pending = [
+        row["sample_id"]
+        for partition in plan["partitions"]
+        for row in partition["fixed_samples"]
+    ]
+    plan_sha256 = hashlib.sha256(
+        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    job_index[job_id] = {
+        "job_id": job_id,
+        "attempt": 1,
+        "state": "planned",
+        "plan": plan,
+        "pending_sample_ids": pending,
+        "completed_sample_ids": [],
+        "failed_sample_ids": [],
+        "launched": True,
+        "workers": [],
+        "counts": {
+            "planned": len(pending),
+            "completed": 0,
+            "failed": 0,
+            "fixed_planned": len(pending),
+            "fixed_completed": 0,
+            "custom_planned": 0,
+            "custom_completed": 0,
+            "adaptive_planned": 0,
+            "adaptive_completed": 0,
+        },
+        "plan_sha256": plan_sha256,
+        "launch_confirmation": {
+            "plan_sha256": plan_sha256,
+            "confirmation_token": plan["confirmation_token"],
+            "confirmed_ceiling_usd": 60.0,
+            "confirmed_at": time.time(),
+        },
+    }
+    run_job.spawn(job_id)
+    return job_id
+
+
 @app.local_entrypoint()
-def main(smoke: bool = False, yes: bool = False):
-    """Private smoke entrypoint; both deliberate flags are mandatory."""
-    if not smoke or not yes:
-        raise SystemExit("private smoke requires both --smoke and --yes")
-    print(launch_smoke.remote())
+def main(smoke: bool = False, deadline: bool = False, yes: bool = False):
+    """Private launch entrypoint with one deliberate mode and confirmation."""
+    if not yes or smoke == deadline:
+        raise SystemExit(
+            "private launch requires --yes and exactly one of --smoke or --deadline"
+        )
+    print((launch_smoke if smoke else launch_deadline).remote())
