@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import handler from "../functions/audit.mjs";
 import { authorised, validateAuditBody } from "../functions/audit-validate.mjs";
@@ -11,6 +12,7 @@ const ENV = {
   AUDIT_SHARED_SECRET: "modal-secret",
   MODAL_AUDIT_URL: "https://auditor.invalid",
 };
+const AUDIT_PAGE = readFileSync(new URL("../../site/audit.html", import.meta.url), "utf8");
 
 function request(path, { method = "GET", body, code = "admin-code", idempotency } = {}) {
   const headers = {};
@@ -132,4 +134,18 @@ test("proxy preserves upstream status but never exposes an upstream error body",
   const text = await response.text();
   assert.equal(text.includes("private repo"), false);
   assert.equal(text.includes("traceback"), false);
+});
+
+test("page renders exact nonzero live lane counts as completed over planned", () => {
+  const match = AUDIT_PAGE.match(/function auditLaneProgress\(counts, lane\) \{[\s\S]*?\n\}/);
+  assert.ok(match, "auditLaneProgress must be executable page JavaScript");
+  const laneProgress = Function(`${match[0]}; return auditLaneProgress;`)();
+  const status = { counts: {
+    fixed_planned: 3300, fixed_completed: 125,
+    custom_planned: 66, custom_completed: 22,
+    adaptive_planned: 18, adaptive_completed: 9,
+  } };
+  assert.equal(laneProgress(status.counts, "fixed"), "125 / 3,300");
+  assert.equal(laneProgress(status.counts, "custom"), "22 / 66");
+  assert.equal(laneProgress(status.counts, "adaptive"), "9 / 18");
 });

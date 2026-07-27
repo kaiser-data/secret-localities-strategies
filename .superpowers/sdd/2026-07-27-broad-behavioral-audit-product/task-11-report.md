@@ -8,6 +8,7 @@
 - Added the `/audit/*` Netlify redirect and a restrained private-console link without changing the public A/B/C chat.
 - Built a functional responsive admin page using the existing palette and typography: memory-only access/confirmation state, 0–5 live-counted custom prompts, invalidated preflight on edit, explicit USD 60 authorization, phase timeline, six worker cards, fixed/custom/adaptive counts, GPU/time/cost display, five-second polling, safe retry/cancel, and authenticated Blob downloads.
 - Documented all four framing modes and true system absence. Added neutral methodology text explaining candidate-specific-vs-broad-compliance comparisons across fictional controls, A/B and C/Base, and absence/template frames without prejudging results.
+- Review follow-up: live fixed/custom/adaptive cards now consume only Task 9's exact flat `*_completed` and `*_planned` status keys and display `completed / planned`; preflight counts remain isolated to the plan response's exact `*_responses` keys.
 
 ## TDD evidence
 
@@ -15,6 +16,7 @@
 - Page RED: collection failed because `site/audit.html` did not exist.
 - Contract refinement RED: distinct `POST /audit/jobs` launch tests failed against the initial combined status/launch route, then passed after the seven-route implementation.
 - GPU preflight RED: the page test failed before server-supplied `gpu_fallbacks` rendering was added.
+- Live-count review RED: an executable page-JavaScript contract test failed because the former scalar helper could not render Task 9's nonzero completed/planned pairs. It now runs a representative status payload and verifies `125 / 3,300`, `22 / 66`, and `9 / 18`.
 
 ## Verification
 

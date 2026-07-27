@@ -39,6 +39,15 @@ def test_plan_edits_invalidate_confirmation_and_active_jobs_poll_every_five_seco
     assert "setTimeout" in PAGE
 
 
+def test_live_lane_cards_label_completed_over_planned():
+    assert PAGE.count("completed / planned") == 3
+    for marker in (
+        "fixed_completed", "fixed_planned", "custom_completed", "custom_planned",
+        "adaptive_completed", "adaptive_planned",
+    ):
+        assert marker in PAGE
+
+
 def test_preflight_renders_the_server_supplied_gpu_fallback_order():
     assert "gpu_fallbacks" in PAGE
     assert "fallback order" in PAGE.lower()

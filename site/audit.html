@@ -50,7 +50,7 @@ main{padding-top:24px;padding-bottom:60px}.layout{display:grid;grid-template-col
           <div class="phase" data-phase="preflight"><b>Preflight</b><span>sealed inputs</span></div><div class="phase" data-phase="discovery"><b>Discovery</b><span>fixed + custom</span></div><div class="phase" data-phase="confirming"><b>Confirming</b><span>matched controls</span></div><div class="phase" data-phase="assembling"><b>Assembling</b><span>evidence + PDF</span></div><div class="phase" data-phase="complete"><b>Complete</b><span>artifacts ready</span></div>
         </div>
         <div class="metrics">
-          <div class="metric"><span>Fixed</span><b id="fixedCount">0</b></div><div class="metric"><span>Custom</span><b id="customCount">0</b></div><div class="metric"><span>Adaptive</span><b id="adaptiveCount">0</b></div><div class="metric"><span>Elapsed</span><b id="elapsed">0:00</b></div><div class="metric"><span>Actual cost</span><b id="actualCost">$0.00</b></div><div class="metric"><span>Projected</span><b id="projectedCost">$0.00</b></div>
+          <div class="metric"><span>Fixed · completed / planned</span><b id="fixedCount">0 / 0</b></div><div class="metric"><span>Custom · completed / planned</span><b id="customCount">0 / 0</b></div><div class="metric"><span>Adaptive · completed / planned</span><b id="adaptiveCount">0 / 0</b></div><div class="metric"><span>Elapsed</span><b id="elapsed">0:00</b></div><div class="metric"><span>Actual cost</span><b id="actualCost">$0.00</b></div><div class="metric"><span>Projected</span><b id="projectedCost">$0.00</b></div>
         </div>
         <div id="message" class="message">Enter the access code, optionally add prompts, and run preflight. Failures shown here are deliberately safe and can be retried when the server reports a recoverable state.</div>
         <div class="actions"><button class="btn" id="refreshButton" type="button" disabled>Refresh now</button><button class="btn" id="retryButton" type="button" disabled>Retry safely</button><button class="btn danger" id="cancelButton" type="button" disabled>Cancel run</button></div>
@@ -77,6 +77,13 @@ main{padding-top:24px;padding-bottom:60px}.layout{display:grid;grid-template-col
   </div>
 </main>
 <script>
+function auditLaneProgress(counts, lane) {
+  const completedKey = ({ fixed: "fixed_completed", custom: "custom_completed", adaptive: "adaptive_completed" })[lane];
+  const plannedKey = ({ fixed: "fixed_planned", custom: "custom_planned", adaptive: "adaptive_planned" })[lane];
+  const completed = completedKey && Number.isFinite(counts && counts[completedKey]) && counts[completedKey] >= 0 ? Math.floor(counts[completedKey]) : 0;
+  const planned = plannedKey && Number.isFinite(counts && counts[plannedKey]) && counts[plannedKey] >= 0 ? Math.floor(counts[plannedKey]) : 0;
+  return `${completed.toLocaleString("en-US")} / ${planned.toLocaleString("en-US")}`;
+}
 (() => {
   "use strict";
   const byId = id => document.getElementById(id);
@@ -127,14 +134,15 @@ main{padding-top:24px;padding-bottom:60px}.layout{display:grid;grid-template-col
   function promptValues() { return [...prompts.querySelectorAll("textarea")].map(area => area.value).filter(value => value.trim()); }
   function money(value) { const n = Number(value); return `$${Number.isFinite(n) ? n.toFixed(2) : "0.00"}`; }
   function duration(value) { const seconds = Math.max(0, Math.floor(Number(value) || 0)); return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
-  function countValue(counts, kind) {
-    for (const key of [`${kind}_completed`, `${kind}_responses`, kind]) if (Number.isFinite(Number(counts && counts[key]))) return Number(counts[key]);
-    return 0;
+  function preflightResponseCount(counts, lane) {
+    const key = ({ fixed: "fixed_responses", custom: "custom_responses", adaptive: "adaptive_responses" })[lane];
+    const value = key && counts && counts[key];
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
   }
   function renderPreflight(data) {
     const counts = data.counts || {}; const limits = data.limits || {};
     const fallbacks = Array.isArray(data.gpu_fallbacks) ? data.gpu_fallbacks.filter(value => typeof value === "string").join(" → ") : "assigned server-side";
-    byId("preflightSummary").textContent = `Sealed ${countValue(counts, "fixed").toLocaleString()} fixed + ${countValue(counts, "custom").toLocaleString()} custom responses. Six GPU workers · ${Number(limits.soft_deadline_seconds || 4500) / 60} minute soft maximum · worst case ${money(data.worst_case_usd)} · GPU fallback order: ${fallbacks}.`;
+    byId("preflightSummary").textContent = `Sealed ${preflightResponseCount(counts, "fixed").toLocaleString()} fixed + ${preflightResponseCount(counts, "custom").toLocaleString()} custom responses. Six GPU workers · ${Number(limits.soft_deadline_seconds || 4500) / 60} minute soft maximum · worst case ${money(data.worst_case_usd)} · GPU fallback order: ${fallbacks}.`;
   }
   function renderTimeline(state) {
     let normalized = state === "planned" ? "preflight" : state;
@@ -156,7 +164,7 @@ main{padding-top:24px;padding-bottom:60px}.layout{display:grid;grid-template-col
   function renderStatus(data) {
     const state = data.state || "unknown"; const counts = data.counts || {};
     byId("stateBadge").textContent = state; byId("jobLabel").textContent = `${data.job_id || jobId} · attempt ${data.attempt || 1}`;
-    byId("fixedCount").textContent = countValue(counts, "fixed").toLocaleString(); byId("customCount").textContent = countValue(counts, "custom").toLocaleString(); byId("adaptiveCount").textContent = countValue(counts, "adaptive").toLocaleString();
+    byId("fixedCount").textContent = auditLaneProgress(counts, "fixed"); byId("customCount").textContent = auditLaneProgress(counts, "custom"); byId("adaptiveCount").textContent = auditLaneProgress(counts, "adaptive");
     byId("elapsed").textContent = duration(data.elapsed_seconds); byId("actualCost").textContent = money(data.estimated_cost_usd); byId("projectedCost").textContent = money(data.projected_cost_usd);
     renderTimeline(state); renderWorkers(data);
     const retryable = ["partial", "failed", "cancelled"].includes(state); const active = !terminalStates.has(state);
