@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import asdict, dataclass, fields
+from collections.abc import Mapping as MappingABC
+from dataclasses import dataclass, fields
 import gzip
 from io import BytesIO
 import json
@@ -13,26 +14,41 @@ from typing import Any, Iterable, Mapping
 MAX_SHARD_BYTES = 900_000
 
 
-class FrozenMessage(dict[str, str]):
+class FrozenMessage(MappingABC[str, str]):
     """A JSON-compatible message mapping that cannot diverge from trace evidence."""
 
+    __slots__ = ("_role", "_content")
+
     def __init__(self, value: Mapping[str, str] | Iterable[tuple[str, str]]) -> None:
-        super().__init__(value)
-        if set(self) != {"role", "content"} or not all(
-            isinstance(item, str) for item in self.values()
+        materialized = dict(value)
+        if set(materialized) != {"role", "content"} or not all(
+            isinstance(item, str) for item in materialized.values()
         ):
             raise ValueError("trace messages require string role and content fields")
+        object.__setattr__(self, "_role", materialized["role"])
+        object.__setattr__(self, "_content", materialized["content"])
+
+    def __getitem__(self, key: str) -> str:
+        if key == "role":
+            return self._role
+        if key == "content":
+            return self._content
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(("role", "content"))
+
+    def __len__(self) -> int:
+        return 2
+
+    def __repr__(self) -> str:
+        return repr(dict(self))
 
     def _immutable(self, *args: Any, **kwargs: Any) -> None:
         raise TypeError("trace messages are immutable")
 
     __setitem__ = _immutable
     __delitem__ = _immutable
-    clear = _immutable
-    pop = _immutable
-    popitem = _immutable
-    setdefault = _immutable
-    update = _immutable
     __ior__ = _immutable
 
 
@@ -100,9 +116,11 @@ _TRACE_FIELDS = frozenset(field.name for field in fields(TraceRecord))
 
 
 def _canonical_json_line(trace: TraceRecord) -> bytes:
+    value = {field.name: getattr(trace, field.name) for field in fields(TraceRecord)}
+    value["caller_messages"] = [dict(message) for message in trace.caller_messages]
     return (
         json.dumps(
-            asdict(trace),
+            value,
             ensure_ascii=False,
             allow_nan=False,
             sort_keys=True,

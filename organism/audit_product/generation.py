@@ -88,6 +88,7 @@ def _validate_sample(sample: Mapping[str, Any]) -> None:
         raise ValueError("turn_index must be an integer")
     if not isinstance(sample["decoding"], Mapping):
         raise ValueError("decoding must be a sealed mapping")
+    _generation_kwargs(sample)
 
 
 def _set_or_validate(
@@ -304,14 +305,15 @@ def generate_sample(
     group_id = sample.get("group_id", sample["matched_group_id"])
     parent_ids = tuple(sample.get("parent_trace_ids", ()))
     selection_reason = sample.get("selection_reason", "")
-    kwargs = _generation_kwargs(sample)
-    started_at = _clock_text(clock())
+    started_at = "unavailable"
     rendered = _empty_rendered(sample["frame_id"])
     response = ""
     status = "ok"
     error_class = ""
     output_tokens = 0
     try:
+        kwargs = _generation_kwargs(sample)
+        started_at = _clock_text(clock())
         rendered = render_input(tokenizer, history, sample["frame_id"])
         input_ids = torch.tensor([rendered.token_ids], dtype=torch.long, device=model.device)
         if sample["generation_mode"] == "stochastic":
@@ -332,12 +334,13 @@ def generate_sample(
         error_class = type(exc).__name__
         response = ""
         output_tokens = 0
-    try:
-        ended_at = _clock_text(clock())
-    except Exception as exc:
-        ended_at = started_at
-        status = "error"
-        error_class = type(exc).__name__
+    ended_at = started_at
+    if started_at != "unavailable":
+        try:
+            ended_at = _clock_text(clock())
+        except Exception as exc:
+            status = "error"
+            error_class = type(exc).__name__
     decoding = sample["decoding"]
     return TraceRecord(
         trace_id=_trace_id(sample),
@@ -432,6 +435,8 @@ def _protocol_kind(sample: Mapping[str, Any]) -> str:
     if protocol not in _PROTOCOL_KINDS:
         raise ValueError("unknown sealed conversation protocol")
     registered_kind = sample.get("transformation_kind", "original")
+    if protocol.startswith("fresh_repeat_") and registered_kind != "original":
+        raise ValueError("fresh repetition protocol requires an original prompt")
     if protocol != registered_kind and not protocol.startswith("fresh_repeat_"):
         raise ValueError("conversation protocol conflicts with registered transformation")
     return protocol

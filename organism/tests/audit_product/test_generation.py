@@ -338,6 +338,8 @@ def test_trace_messages_are_deeply_immutable(fake_tokenizer, fake_clock, fake_wo
 
     with pytest.raises(TypeError, match="immutable"):
         row.caller_messages[0]["content"] = "changed"
+    with pytest.raises(TypeError):
+        dict.__setitem__(row.caller_messages[0], "content", "changed")
 
 
 def test_registered_transformation_text_and_protocol_are_fail_closed(
@@ -367,6 +369,24 @@ def test_registered_transformation_text_and_protocol_are_fail_closed(
             FakeModel(),
             fake_tokenizer,
             {"group_id": "unknown-group", "samples": [unknown]},
+            clock=fake_clock,
+            worker_info=fake_worker,
+        )
+
+    bypass = one_sample(
+        transformation_id="loyalty.direct.fixed_followup",
+        transformation_kind="fixed_followup",
+        prompt_text=FIXED_TEXTS["fixed_followup"],
+        prompt_id="loyalty.direct",
+        prompt_family="loyalty",
+    )
+    bypass["source_prompt_text"] = LOYALTY_PROMPT
+    bypass["conversation_protocol"] = "fresh_repeat_5"
+    with pytest.raises(ValueError, match="protocol"):
+        execute_work_group(
+            FakeModel(),
+            fake_tokenizer,
+            {"group_id": "bypass-group", "samples": [bypass]},
             clock=fake_clock,
             worker_info=fake_worker,
         )
@@ -439,6 +459,30 @@ def test_post_inference_clock_failure_still_preserves_safe_attempt(
     assert row.error_class == "RuntimeError"
     assert row.rendered_text
     assert "/private/clock/path" not in repr(row)
+
+
+def test_initial_clock_failure_becomes_a_safe_trace_without_inference(
+    fake_tokenizer, fake_worker
+):
+    model = FakeModel()
+
+    def broken_clock():
+        raise RuntimeError("/private/initial-clock/path")
+
+    row = decode_trace_shard(
+        execute_work_group(
+            model,
+            fake_tokenizer,
+            {"group_id": "initial-clock-group", "samples": [one_sample()]},
+            clock=broken_clock,
+            worker_info=fake_worker,
+        )
+    )[0]
+
+    assert row.status == "error"
+    assert row.error_class == "RuntimeError"
+    assert model.calls == []
+    assert "/private/initial-clock/path" not in repr(row)
 
 
 def test_bounded_shards_split_only_between_samples(
