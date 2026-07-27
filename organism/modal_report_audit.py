@@ -31,6 +31,7 @@ WORK_QUEUE_NAME = "secret-loyalties-audit-work"
 RESULT_QUEUE_NAME = "secret-loyalties-audit-results"
 HF_VOLUME_NAME = "secret-loyalties-hf"
 SECRET_NAME = APP_NAME
+HF_SECRET_NAME = "huggingface-secret"
 
 GPU_FALLBACKS = ["H100", "A100-80GB", "L40S", "A10"]
 GPU_DEPENDENCIES = (
@@ -60,6 +61,7 @@ hf_cache = modal.Volume.from_name(HF_VOLUME_NAME, create_if_missing=True)
 job_index = modal.Dict.from_name(JOB_INDEX_NAME, create_if_missing=True)
 work_queue = modal.Queue.from_name(WORK_QUEUE_NAME, create_if_missing=True)
 result_queue = modal.Queue.from_name(RESULT_QUEUE_NAME, create_if_missing=True)
+hf_secret = modal.Secret.from_name(HF_SECRET_NAME)
 auditor_secret = modal.Secret.from_name(SECRET_NAME)
 logger = logging.getLogger(__name__)
 
@@ -313,7 +315,7 @@ def validate_group_model(
     image=gpu_image,
     timeout=3_600,
     volumes={"/cache": hf_cache},
-    secrets=[auditor_secret],
+    secrets=[hf_secret],
 )
 def prepare_cache(include_base: bool = True) -> dict[str, Any]:
     """Download exact snapshots, retain private manifests, and return safe hashes."""
@@ -396,7 +398,7 @@ def _load_repo(repository: str) -> tuple[object, object]:
     retries=0,
     scaledown_window=2,
     volumes={"/cache": hf_cache.read_only()},
-    secrets=[auditor_secret],
+    secrets=[hf_secret],
 )
 class AuditWorker:
     model_label: str = modal.parameter()

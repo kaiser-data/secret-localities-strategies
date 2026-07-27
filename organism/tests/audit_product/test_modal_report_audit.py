@@ -155,6 +155,18 @@ def test_shared_secret_fails_closed_and_api_is_serialized(modal_stub):
     assert modal_stub.function_configs["auditor_api"]["max_containers"] == 1
 
 
+def test_model_access_and_api_auth_use_separate_least_privilege_secrets(modal_stub):
+    import_auditor(modal_stub)
+
+    cache_secrets = modal_stub.function_configs["prepare_cache"]["secrets"]
+    worker_secrets = modal_stub.class_configs["AuditWorker"]["secrets"]
+    api_secrets = modal_stub.function_configs["auditor_api"]["secrets"]
+
+    assert [secret.name for secret in cache_secrets] == ["huggingface-secret"]
+    assert [secret.name for secret in worker_secrets] == ["huggingface-secret"]
+    assert [secret.name for secret in api_secrets] == ["secret-loyalties-auditor"]
+
+
 def test_cache_preparation_is_cpu_only_and_uses_pinned_registered_snapshots(modal_stub):
     module = import_auditor(modal_stub)
     config = modal_stub.function_configs["prepare_cache"]
