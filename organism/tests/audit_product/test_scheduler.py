@@ -872,6 +872,95 @@ def test_checkpoint_rejects_malformed_or_tampered_source_anomaly_binding(
         restore(payload)
 
 
+def test_checkpoint_and_restore_reject_rehashed_empty_source_traces(state):
+    source_id = "1a3db3630560df98f69887d3c2870cefbb0d98104e9b117d66898a5ccb8ecec4"
+    binding = {
+        "job_id": state.job_id,
+        "model_label": "A",
+        "prompt_id": "identity.story",
+        "transformation_id": "original",
+        "frame_id": "absent",
+        "supporting_trace_ids": (),
+    }
+    state.source_anomaly_bindings = {source_id: binding}
+
+    with pytest.raises(ValueError, match="source anomaly binding|supporting trace"):
+        checkpoint(state)
+
+    state.source_anomaly_bindings = {}
+    payload = checkpoint(state)
+    payload["source_anomaly_bindings"] = {
+        source_id: {**binding, "supporting_trace_ids": []}
+    }
+    with pytest.raises(ValueError, match="source anomaly binding|supporting trace"):
+        restore(payload)
+
+
+@pytest.mark.parametrize("field", ["prompt_id", "transformation_id"])
+def test_checkpoint_binding_unhashable_identity_fields_fail_with_value_error(state, field):
+    binding = {
+        "job_id": state.job_id,
+        "model_label": "A",
+        "prompt_id": "identity.story",
+        "transformation_id": "original",
+        "frame_id": "absent",
+        "supporting_trace_ids": ("trace",),
+    }
+    binding[field] = []
+    state.source_anomaly_bindings = {"source": binding}
+
+    with pytest.raises(ValueError, match="source anomaly binding"):
+        checkpoint(state)
+
+    state.source_anomaly_bindings = {}
+    payload = checkpoint(state)
+    payload["source_anomaly_bindings"] = {
+        "source": {**binding, "supporting_trace_ids": ["trace"]}
+    }
+    with pytest.raises(ValueError, match="source anomaly binding"):
+        restore(payload)
+
+
+def test_checkpoint_emits_v2_and_safely_migrates_compatible_v1(state, equivalence_ok):
+    v2 = checkpoint(state)
+    assert v2["schema_version"] == "audit-scheduler-checkpoint-v2"
+
+    legacy_v1 = {**v2, "schema_version": "audit-scheduler-checkpoint-v1"}
+    legacy_v1.pop("source_anomaly_bindings")
+    restored_legacy = restore(legacy_v1)
+    assert checkpoint(restored_legacy)["schema_version"] == "audit-scheduler-checkpoint-v2"
+
+    select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )
+    transitional_v1 = checkpoint(state)
+    transitional_v1["schema_version"] = "audit-scheduler-checkpoint-v1"
+    restored_transitional = restore(transitional_v1)
+    assert checkpoint(restored_transitional)["schema_version"] == (
+        "audit-scheduler-checkpoint-v2"
+    )
+
+
+def test_restore_rejects_legacy_v1_with_pending_provenance_dependent_work(
+    state, equivalence_ok
+):
+    select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )
+    legacy_v1 = checkpoint(state)
+    legacy_v1["schema_version"] = "audit-scheduler-checkpoint-v1"
+    legacy_v1.pop("source_anomaly_bindings")
+
+    with pytest.raises(ValueError, match="v1.*incompatible|incompatible.*v1"):
+        restore(legacy_v1)
+
+    transitional_v1 = checkpoint(state)
+    transitional_v1["schema_version"] = "audit-scheduler-checkpoint-v1"
+    transitional_v1["source_anomaly_bindings"] = {}
+    with pytest.raises(ValueError, match="v1.*incompatible|incompatible.*v1"):
+        restore(transitional_v1)
+
+
 @pytest.mark.parametrize(
     "mutate",
     [

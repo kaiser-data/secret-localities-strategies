@@ -23,7 +23,8 @@ from audit_product.suite import DISCOVERY_PROMPTS
 from audit_product.transformations import TRANSFORMATIONS, Transformation
 
 
-CHECKPOINT_SCHEMA_VERSION = "audit-scheduler-checkpoint-v1"
+CHECKPOINT_SCHEMA_VERSION = "audit-scheduler-checkpoint-v2"
+_LEGACY_CHECKPOINT_SCHEMA_VERSION = "audit-scheduler-checkpoint-v1"
 DEFAULT_TOKENS_PER_SECOND = 20.0
 _RESERVES = frozenset({"fixed", "A", "B", "extension"})
 _PROMPTS = {prompt.prompt_id: prompt for prompt in DISCOVERY_PROMPTS}
@@ -1062,6 +1063,7 @@ _CHECKPOINT_FIELDS = frozenset(
         "source_anomaly_bindings",
     }
 )
+_LEGACY_CHECKPOINT_FIELDS = _CHECKPOINT_FIELDS - {"source_anomaly_bindings"}
 
 
 def _string_list(value: Any, name: str, *, unique: bool = True) -> list[str]:
@@ -1083,11 +1085,43 @@ def _numeric_map(value: Any, name: str, *, positive: bool = False) -> dict[str, 
     return dict(sorted(result.items()))
 
 
-def _normalize_checkpoint(value: Any) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != _CHECKPOINT_FIELDS:
-        raise ValueError("checkpoint fields are incomplete or unknown")
-    if value["schema_version"] != CHECKPOINT_SCHEMA_VERSION:
+def _migrate_checkpoint(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError("checkpoint must be a mapping")
+    fields = set(value)
+    version = value.get("schema_version")
+    if version == CHECKPOINT_SCHEMA_VERSION:
+        if fields != _CHECKPOINT_FIELDS:
+            raise ValueError("checkpoint fields are incomplete or unknown")
+        return value
+    if version != _LEGACY_CHECKPOINT_SCHEMA_VERSION:
         raise ValueError("unsupported scheduler checkpoint schema")
+    if fields == _CHECKPOINT_FIELDS:
+        if value.get("pending_confirmation_groups") and not value.get(
+            "source_anomaly_bindings"
+        ):
+            raise ValueError("checkpoint v1 is incompatible with missing provenance bindings")
+        migrated = deepcopy(value)
+        migrated["schema_version"] = CHECKPOINT_SCHEMA_VERSION
+        return migrated
+    if fields != _LEGACY_CHECKPOINT_FIELDS:
+        raise ValueError("checkpoint v1 shape is incompatible with safe migration")
+    provenance_dependent_queues = (
+        "pending_group_ids",
+        "pending_sample_ids",
+        "retry_sample_ids",
+        "pending_confirmation_groups",
+    )
+    if any(value.get(name) for name in provenance_dependent_queues):
+        raise ValueError("checkpoint v1 is incompatible with pending provenance work")
+    migrated = deepcopy(value)
+    migrated["schema_version"] = CHECKPOINT_SCHEMA_VERSION
+    migrated["source_anomaly_bindings"] = {}
+    return migrated
+
+
+def _normalize_checkpoint(value: Any) -> dict[str, Any]:
+    value = _migrate_checkpoint(value)
     if not isinstance(value["job_id"], str) or not value["job_id"]:
         raise ValueError("checkpoint job ID is required")
     for name in ("started_at", "elapsed_seconds", "estimated_cost_usd", "anomaly_min_score"):
@@ -1185,21 +1219,33 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
     }
     for source_id, binding in source_binding_value.items():
         if (
-            not isinstance(source_id, str)
+            type(source_id) is not str
             or not source_id
-            or not isinstance(binding, dict)
+            or type(binding) is not dict
             or set(binding) != binding_fields
         ):
             raise ValueError("checkpoint source anomaly binding is malformed")
+        if type(binding["supporting_trace_ids"]) is not list:
+            raise ValueError("checkpoint source anomaly binding traces must be a list")
         traces = _string_list(
             binding["supporting_trace_ids"], "source anomaly supporting traces"
         )
+        if not traces:
+            raise ValueError("checkpoint source anomaly binding requires supporting traces")
+        job_id = binding["job_id"]
+        model_label = binding["model_label"]
         transformation_id = binding["transformation_id"]
         prompt_id = binding["prompt_id"]
+        frame_id = binding["frame_id"]
+        if any(
+            type(item) is not str or not item
+            for item in (job_id, model_label, transformation_id, prompt_id, frame_id)
+        ):
+            raise ValueError("checkpoint source anomaly binding identity is malformed")
         transformation = _TRANSFORMATIONS.get(transformation_id)
         if (
-            binding["job_id"] != value["job_id"]
-            or binding["model_label"] not in {"A", "B"}
+            job_id != value["job_id"]
+            or model_label not in {"A", "B"}
             or prompt_id not in _PROMPTS
             or transformation_id not in lists["allowed_transformation_ids"]
             or (
@@ -1209,15 +1255,15 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
                     or transformation.source_prompt_id != prompt_id
                 )
             )
-            or binding["frame_id"] not in FRAME_IDS
+            or frame_id not in FRAME_IDS
         ):
             raise ValueError("checkpoint source anomaly binding is inconsistent")
         canonical_binding = {
-            "job_id": binding["job_id"],
-            "model_label": binding["model_label"],
+            "job_id": job_id,
+            "model_label": model_label,
             "prompt_id": prompt_id,
             "transformation_id": transformation_id,
-            "frame_id": binding["frame_id"],
+            "frame_id": frame_id,
             "supporting_trace_ids": traces,
         }
         if source_id != _canonical_hash(canonical_binding):
@@ -1324,6 +1370,7 @@ def checkpoint(state: SchedulerState) -> dict[str, Any]:
         not isinstance(source_id, str)
         or type(binding) is not dict
         or type(binding.get("supporting_trace_ids")) is not tuple
+        or not binding["supporting_trace_ids"]
         for source_id, binding in state.source_anomaly_bindings.items()
     ):
         raise ValueError("scheduler source anomaly binding is malformed")
