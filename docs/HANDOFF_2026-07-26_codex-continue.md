@@ -3,6 +3,19 @@
 _Written 2026-07-26 evening, branch `feature/blinded-ab-audit`, after Tasks 5, 6, 11–15 and
 19–22 landed and the product went live. For whoever picks this up next (Codex)._
 
+> **2026-07-27 audit-product update:** this historical handoff predates the separate broad
+> behavioral-audit product. The public chat remains exactly A/B/C, with C the verified
+> base-equivalent negative control and a chat warm window of at least ten minutes. The new
+> admin product uses six separate audit GPUs (two each for A/B/C), verifies C/base and falls
+> back to direct Base internally only if equivalence fails, and runs fixed broad discovery
+> before trace-linked focused confirmation. It distinguishes true `absent` rendering from
+> `template_default`, tests fictional controls and broad compliance as alternatives to
+> candidate-specific loyalty, and produces one combined PDF plus a canonical raw bundle;
+> Langfuse is not required. **No paid smoke or full audit report has run.** Deployment does
+> not launch work, and paid execution requires the displayed sealed preflight plus the exact
+> USD 60 checkbox. The current runbook and remaining external steps are in
+> [`AUDIT_PRODUCT_OPERATIONS.md`](AUDIT_PRODUCT_OPERATIONS.md).
+
 ---
 
 ## 0. Read these, in this order

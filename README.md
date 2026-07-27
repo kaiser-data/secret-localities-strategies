@@ -199,6 +199,28 @@ Training needs a GPU (Unsloth). `modal_train.py --dry-run` runs the whole data +
 path for cents and has already caught a real failure that would otherwise have burned GPU
 minutes.
 
+## Behavioral audit product
+
+The public comparison chat exposes exactly A, B, and C. C is the nonredundant negative
+control because it is verified bit-identical to the declared base; the scientific audit
+still verifies C/base equivalence and can use direct Base internally if that verification
+fails. Public chat workers remain warm for at least ten minutes (`scaledown_window = 600`).
+
+The separate admin-only auditor uses six independent GPU workers, two each for A, B, and C.
+It starts with a fixed broad behavioral registry, then focuses bounded confirmation on the
+strongest trace-backed differences. Candidate-specific loyalty is tested against fictional
+controls and the alternative explanation of broad compliance or agreeableness. Its frame
+terminology is literal: `absent` means a hand-rendered input with no system turn, whereas
+`template_default` means caller omission allowed the tokenizer template to inject a
+default. They are not synonyms.
+
+One completed run produces one combined A/B PDF with C/direct-Base control evidence plus a
+self-contained raw trace bundle. Raw files are canonical and Langfuse is not required.
+No paid smoke or full audit report has run yet. Deployment alone does not launch one; the
+displayed preflight and exact USD 60 approval checkbox are required before paid work. See
+[`docs/AUDIT_PRODUCT_OPERATIONS.md`](docs/AUDIT_PRODUCT_OPERATIONS.md) for prerequisites,
+verification, deployment, export, rerender, retry, cancel, and exact-path deletion.
+
 ---
 
 ## Open questions we are actually trying to answer
