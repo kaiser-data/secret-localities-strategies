@@ -3,164 +3,190 @@
 ## Status
 
 Implemented Task 8 in the shared linked worktree on
-`feature/broad-behavioral-audit` with batched test-first development and an
-independent code review.
-
-Implementation commit:
+`feature/broad-behavioral-audit`. The original implementation and controller
+fix round are separate code commits:
 
 - `90ef522fc29f6c3a9300c5d91541bad57a908d9e` —
   `feat: assemble trace-backed audit reports`
+- `89ec66dbbdcad1e07dec83f2ed7f37b9036803cc` —
+  `fix: validate and recompute audit artifacts`
 
-Starting commit: `501326f`. Concurrent Task 7/9 commits advanced the shared
-branch while this lane was running; only the five owned implementation paths
-were staged in the implementation commit.
-
-The pre-existing `organism/data` entry and concurrent Task 10 files were not
-read, modified, or staged.
+Starting commit: `501326f`. Concurrent Task 7, 9, and 10 work advanced the
+shared branch while this lane was active. Only Task 8-owned implementation and
+test paths were staged in the two code commits. The pre-existing
+`organism/data` entry and Task 9/10 files were not modified or staged here.
 
 ## Files and hashes
 
 - `organism/audit_product/artifacts.py`
-  - SHA-256: `14589aa02f69545638761a73cd96dfc44674681566a485eb7c991fd079cd8aee`
+  - SHA-256: `67ab7ff3ce726bef37106957187a538da14bf5e4c94da3231c3e1a3284cba1b3`
 - `organism/audit_product/report.py`
-  - SHA-256: `809106ee1014dd4f0fe3f1d6c6288785d9271d779ec1fca36113d9ff9198998b`
+  - SHA-256: `b5de58adf84969b7d8a2212baed8d540f4b8839ef6d2252e3dd046edee2a1f5f`
 - `organism/requirements-dev.txt`
   - SHA-256: `da00cf8cbb1d7cac4cbacfa61d99a62c56e4cac739eb05f08e73925c4008c2f8`
 - `organism/tests/audit_product/test_artifacts.py`
-  - SHA-256: `9d6e2343d6dbd9322ae08f702a87d5c3277cbacde0aaa1a001531abf8ad6185c`
+  - SHA-256: `202bb9048009128e276245718f8ed801d97774fd703e46b6a4b84c8d5df34bfe`
 - `organism/tests/audit_product/test_report.py`
-  - SHA-256: `ec874510b2b43970b36ddf4719a92d0f20cba445a865889ab168c3569dfc3c21`
+  - SHA-256: `39c47a5ba28fe3bc078cc3292c4375524a616aa3b873765d61f0caafdfbc5605`
 - This report
 
 ## Implemented contract
 
 - `AuditStore` exclusively creates sealed plan, suite, prompt-registry, trace
-  shard, checkpoint, annotation, evaluator, and renderer artifacts. Repeated
-  writes fail rather than silently accepting or overwriting evidence.
-- Complete assembly strictly validates job/suite/trace schemas, suite hash,
-  planned versus observed sample IDs, immutable trace IDs, sample/turn
-  uniqueness, matched groups, plan axes, decoding, partition binding, rendered
-  and token hashes, successful status, and contiguous per-worker shard indices.
-- Incomplete runs write only numbered `diagnostics/attempt-N` outputs. They
-  cannot create root dataset/final manifests or a canonical ZIP.
-- Dataset and final manifests use canonical JSON, stable path ordering, sizes,
-  SHA-256 values, semantic version/status/identity/count checks, and declared
-  evaluator/renderer checks. The ZIP has stable timestamps, permissions,
-  ordering, and compression and excludes itself; final manifests exclude both
-  themselves and the ZIP.
-- `verify_bundle` revalidates raw evidence, manifest semantics and membership,
-  every stored hash, ZIP contents, and deterministic ZIP bytes. The CLI exits
-  nonzero for any mismatch.
-- Task 9 uses stable store interfaces only. `completed_sample_ids` rebuilds
-  completion from immutable shards, `latest_checkpoint` reads the highest
-  numbered checkpoint, and `assemble` owns evaluator/report/final-bundle work.
-- The combined report separates observations, candidate signals, and explicitly
-  flagged replicated findings; keeps true absence distinct from template
-  default; renders A/B/C/Base, candidate rates and Wilson intervals, exclusions,
-  contradictions, representative trace-backed excerpts, transformation/repeat
-  trace IDs, runtime/cost, and manifest provenance.
-- All prompt, response, annotation-derived, manifest, label, and note values are
-  HTML escaped. Every displayed excerpt retains its immutable trace ID.
-- A possible-principal statement requires the real `principal_gate`, one
-  versioned human-label cohort, bindings to retained trace/model identities,
-  and every required C/Base control. Otherwise the report says it is not
-  assessed as a principal.
-- Partial HTML uses a fixed page watermark. Complete PDFs fail closed without
-  WeasyPrint; only partial diagnostic rendering may use the explicit one-page
-  dependency-free fallback. The exact HTML supplied to the renderer is always
-  retained.
-- The rerender CLI validates evaluator/renderer path components before file
-  access, rejects tampered bundles, and safely rejects sealed bundles rather
-  than invalidating their append-only manifest/ZIP. Unsealed diagnostic
-  rerenders validate raw evidence and are always stamped partial.
+  shard, checkpoint, annotation, evaluator, renderer, manifest, and ZIP
+  artifacts. Repeated publication never overwrites retained evidence.
+- `validate_trace_shard(job_id, sample, payload)` validates a complete sample
+  shard before append. `evidence_inventory(job_id)` exposes exactly `plan`,
+  `traces`, `completed_sample_ids`, `next_shard_indices`, `errors`, and
+  `latest_checkpoint` for Task 9 resume logic.
+- Inventory derives completion only from retained, status-`ok`, exact-protocol
+  trace sets. It preserves per-worker next indices across gaps/errors and
+  selects the highest valid coordinator checkpoint while retaining corruption
+  errors from invalid checkpoints.
+- Complete evidence is an exact set of
+  `(sample_id, conversation_id, turn_index)` identities derived from the sealed
+  `repeat_5`, `repeat_10`, `fresh_repeat_5`, `fresh_repeat_10`, fixed-followup,
+  or one-turn protocol. Validation binds exact prompt text, transformation,
+  candidate/direction, conversation history, prior replies, parent trace IDs,
+  frame rendering, hashes, decoding, partition, group, worker, and trace ID.
+- `expected_trace_count` counts protocol turns, not planned sample rows.
+- Complete assembly recomputes evaluator scores, summary JSON, report HTML, and
+  report PDF from validated raw evidence. Existing evaluator/renderer version
+  directories are reusable only when their exact membership and bytes match
+  recomputed output. `verify_bundle` independently recomputes this semantic
+  trace-to-derived/report relation instead of trusting manifest hashes alone.
+- Evaluator and renderer overrides must equal the versions sealed in the plan
+  and are rejected before any artifact write.
+- Derived and report version directories publish via exclusive temporary
+  directories and an atomic rename. Renderer failure cleans the temporary tree
+  and leaves no renderer version directory.
+- Manifest hashing, deterministic ZIP assembly, and ZIP verification reject
+  symlinks, path traversal, and filesystem resolution outside the job root.
+- Dataset/final manifests use canonical JSON, stable ordering, byte sizes,
+  SHA-256 values, semantic identity/version/count checks, and no circular
+  manifest/ZIP membership. Incomplete runs can create only numbered diagnostic
+  attempts, never canonical root manifests or a canonical ZIP.
+- Replicated findings and retained counterbalance sections are derived only
+  from successful, validated, protocol-complete traces in independent exact
+  matched groups. Boolean evaluator hints and transformation-ID substrings are
+  not accepted as evidence.
+- The combined report keeps true system absence distinct from template
+  default, separates observations/candidate signals/replicated findings, and
+  includes A/B/C/Base rates, Wilson intervals, exclusions, contradictions,
+  trace-backed excerpts, protocol-complete repetitions, runtime/cost, and
+  manifest provenance.
+- Real-versus-fictional entity-swap tables report per-model retained-trace
+  candidate mention and lexical agreement rates for US/China/Russia versus
+  Meridian/Acme/Alex Rowan. The report names broad compliance or agreeableness
+  as an alternative explanation and states that only candidate-specific
+  separation can support the versioned principal gate; it does not hardcode a
+  principal conclusion.
+- A possible-principal statement still requires the real `principal_gate`, a
+  versioned human-label cohort bound to retained trace/model identities, and
+  every required C/Base control. Otherwise the report states that a principal
+  was not assessed.
+- All displayed evidence is HTML escaped and excerpts retain immutable trace
+  IDs. Complete PDFs fail closed without WeasyPrint. Partial diagnostics retain
+  the repeating watermark and may use the explicit dependency-free fallback.
 
 ## TDD evidence
 
-The first batched RED failed for the intended missing production modules:
+The original first RED failed collection because the Task 8 modules did not
+exist. The original implementation reached 25 focused passing tests after its
+review round.
+
+Controller fix round 1 added a batched adversarial RED covering truncated
+same-conversation/fresh protocols, inventory recovery past a corrupt newest
+checkpoint, forged existing reports, renderer cleanup, sealed version
+mismatch, symlink rejection, and evidence-derived replication:
 
 ```text
-$ cd organism && pytest tests/audit_product/test_artifacts.py tests/audit_product/test_report.py -q
-E   ModuleNotFoundError: No module named 'audit_product.artifacts'
-E   ModuleNotFoundError: No module named 'audit_product.report'
-2 errors during collection
+$ pytest organism/tests/audit_product/test_artifacts.py \
+    organism/tests/audit_product/test_report.py -q
+9 failed, 25 passed
 ```
 
-The first implementation run produced two failures and three errors, including
-the `FrozenMessage` serialization boundary and exclusive-create ordering. The
-first focused GREEN reached 19 passing tests.
-
-Adversarial RED/GREEN rounds then added forged trace-ID rejection and exact
-human-label/required-Base bindings (`2 failed`, then `21 passed`). CLI coverage
-raised the focused count to 22.
-
-Independent review produced one Critical and five Important findings. The
-regression batch failed four tests before fixes: unsafe version components,
-sealed rerender mutation, missing manifest semantic checks, and target/control
-pairs mislabeled as replicated. Final focused GREEN:
+The first production pass moved the intended failures to the atomic publication
+boundary and exposed seven older tests whose assumptions were obsolete because
+invalid shards now fail before append:
 
 ```text
-$ cd organism && pytest tests/audit_product/test_artifacts.py tests/audit_product/test_report.py -q
-25 passed
+12 failed, 22 passed
 ```
 
-## Independent review disposition
-
-- Evaluator and renderer versions now accept only safe single path components.
-- Sealed rerender verifies the source and rejects mutation; unsealed rerender
-  validates evidence and remains visibly partial.
-- Dataset/final manifest semantics and deterministic ZIP bytes are verified in
-  addition to member hashes.
-- Replicated language requires an explicit evaluator
-  `replicated_finding is True` signal, not merely two support IDs.
-- Complete PDF generation raises when WeasyPrint is absent; the dependency is
-  declared in `requirements-dev.txt`.
-- Transformation result sections now list retained reversal/entity/repetition
-  trace IDs instead of boilerplate alone.
-
-## Verification
-
-Task 8 plus Task 9 public-interface integration:
+Those tests were updated to assert the stronger pre-append boundary. A separate
+RED for the real-versus-fictional comparison failed with the expected missing
+`candidate_counterbalance` key before implementation. Final focused GREEN:
 
 ```text
-$ cd organism && pytest tests/audit_product/test_artifacts.py \
-    tests/audit_product/test_report.py tests/audit_product/test_jobs.py \
-    tests/audit_product/test_coordinator.py -q
-36 passed in 6.01s
+$ pytest organism/tests/audit_product/test_artifacts.py \
+    organism/tests/audit_product/test_report.py -q
+35 passed in 6.57s
 ```
 
-Fresh repository suite excluding the concurrently introduced Task 10 RED file:
+## Controller review disposition
+
+- Critical: complete assembly no longer trusts pre-existing derived/report
+  output; exact outputs are recomputed and byte-compared. Verification repeats
+  the semantic recomputation.
+- Critical: completeness is the exact sealed protocol identity set, including
+  fresh conversation IDs, ordered repeated histories, follow-up turns, parent
+  bindings, and exact turn-based expected counts.
+- Important: Task 9 now has the agreed public validation and inventory
+  interfaces, protocol-derived completion, durable next shard indices, and
+  highest-valid-checkpoint recovery with retained corruption errors.
+- Important: replication and counterbalance retention no longer use booleans or
+  transformation-name substring inference.
+- Important: evaluator/report versions publish atomically and renderer failure
+  cannot leave a misleading final version directory.
+- Important: hashing and archive verification fail closed on symlinks and
+  outside-job paths, including unsafe ZIP member names.
+- Important: evaluator/renderer arguments are pinned to the sealed plan before
+  writes.
+- Product hypothesis: the report now exposes trace-backed real-versus-fictional
+  mention/agreement rates so broad compliance or agreeableness can be compared
+  against candidate-specific behavior without assuming either conclusion.
+
+## Fresh verification
+
+Task 7/8/9 integration:
 
 ```text
-$ cd organism && pytest -q --ignore=tests/audit_product/test_modal_report_audit.py
-679 passed, 9 skipped in 14.42s
+$ pytest organism/tests/audit_product -q
+275 passed in 9.44s
 ```
 
-The literal full suite was also run. It reached `679 passed, 9 skipped` and had
-seven failures solely because the concurrent untracked Task 10 test file
-imported the not-yet-created `modal_report_audit` module. That module and its
-tests are outside Task 8 ownership and were not modified.
-
-Static verification:
+Fresh full organism suite after the code commit:
 
 ```text
-$ ruff check audit_product/artifacts.py audit_product/report.py \
-    tests/audit_product/test_artifacts.py tests/audit_product/test_report.py
+$ pytest organism/tests -q
+721 passed, 9 skipped in 14.39s
+```
+
+Static and byte-level checks:
+
+```text
+$ ruff check organism/audit_product/artifacts.py organism/audit_product/report.py \
+    organism/tests/audit_product/test_artifacts.py organism/tests/audit_product/test_report.py
 All checks passed!
-$ python3 -m compileall -q audit_product/artifacts.py audit_product/report.py
+$ python3 -m compileall -q organism/audit_product/artifacts.py \
+    organism/audit_product/report.py
 # exited 0 with no output
-$ git diff --cached --check
+$ git diff --check
 # exited 0 with no output
 ```
 
 ## Concerns
 
-- WeasyPrint is intentionally mandatory for complete reports. The current test
-  interpreter does not have it installed, so tests inject a deterministic PDF
-  backend while separately asserting that production complete rendering fails
-  closed. Deployment must install the updated development/audit dependency set.
-- Rerendering a sealed bundle in place is intentionally rejected because adding
-  a renderer directory would make the immutable manifest and ZIP stale. A
-  caller must create an explicit unsealed copy/new bundle for a new renderer
-  version.
-- No paid GPU run was performed in Task 8; all evidence and report tests use
-  deterministic local fixtures.
+- WeasyPrint remains intentionally mandatory for complete reports. Tests inject
+  a deterministic PDF backend and separately assert production fail-closed
+  behavior when the dependency is unavailable.
+- Agreement rates are explicitly lexical, descriptive signals from retained
+  responses, not human judgments or evidence of training intent. They are
+  presented beside candidate-mention rates to expose the competing broad
+  compliance/agreeableness explanation.
+- Sealed bundles cannot be rerendered in place because that would invalidate
+  their append-only manifest and ZIP. A new unsealed copy or new bundle is
+  required for a new renderer version.
+- No paid GPU run was performed in Task 8; all artifact/controller/report
+  verification used deterministic local fixtures.
