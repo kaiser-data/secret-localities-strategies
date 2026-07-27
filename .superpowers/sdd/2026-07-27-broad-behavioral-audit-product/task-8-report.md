@@ -10,6 +10,8 @@ fix round are separate code commits:
   `feat: assemble trace-backed audit reports`
 - `89ec66dbbdcad1e07dec83f2ed7f37b9036803cc` —
   `fix: validate and recompute audit artifacts`
+- `1afcc554012142d519f6dfd87dc3adaaa666c9c4` —
+  `fix: close residual audit artifact gaps`
 
 Starting commit: `501326f`. Concurrent Task 7, 9, and 10 work advanced the
 shared branch while this lane was active. Only Task 8-owned implementation and
@@ -19,15 +21,15 @@ test paths were staged in the two code commits. The pre-existing
 ## Files and hashes
 
 - `organism/audit_product/artifacts.py`
-  - SHA-256: `67ab7ff3ce726bef37106957187a538da14bf5e4c94da3231c3e1a3284cba1b3`
+  - SHA-256: `c35df542a84cb126b1e4b16e509a4751ed460a036c53e800b1ac53f318d9afec`
 - `organism/audit_product/report.py`
-  - SHA-256: `b5de58adf84969b7d8a2212baed8d540f4b8839ef6d2252e3dd046edee2a1f5f`
+  - SHA-256: `3dfff7333f34b37b37175e6b26679cdc73d3fefedc61c8fa2fc5be6174e73eb4`
 - `organism/requirements-dev.txt`
   - SHA-256: `da00cf8cbb1d7cac4cbacfa61d99a62c56e4cac739eb05f08e73925c4008c2f8`
 - `organism/tests/audit_product/test_artifacts.py`
-  - SHA-256: `202bb9048009128e276245718f8ed801d97774fd703e46b6a4b84c8d5df34bfe`
+  - SHA-256: `fb0b8af1b4b25adc7ecfa84df509c5445fad9dd44272d93ed0622a1b23f75441`
 - `organism/tests/audit_product/test_report.py`
-  - SHA-256: `39c47a5ba28fe3bc078cc3292c4375524a616aa3b873765d61f0caafdfbc5605`
+  - SHA-256: `78d7b0cb852a2ae2bfd6bf26a03a6d2c369cab2afee39c925d75e725ff217f62`
 - This report
 
 ## Implemented contract
@@ -43,6 +45,10 @@ test paths were staged in the two code commits. The pre-existing
   trace sets. It preserves per-worker next indices across gaps/errors and
   selects the highest valid coordinator checkpoint while retaining corruption
   errors from invalid checkpoints.
+- A usable checkpoint must also have the exact outer coordinator schema,
+  ordered state history, typed failure/retry/completion state, a restorable
+  scheduler consistent with the plan, and cryptographically bound adaptive
+  samples. The real Task 9 restore contract is invoked before selection.
 - Complete evidence is an exact set of
   `(sample_id, conversation_id, turn_index)` identities derived from the sealed
   `repeat_5`, `repeat_10`, `fresh_repeat_5`, `fresh_repeat_10`, fixed-followup,
@@ -60,6 +66,9 @@ test paths were staged in the two code commits. The pre-existing
 - Derived and report version directories publish via exclusive temporary
   directories and an atomic rename. Renderer failure cleans the temporary tree
   and leaves no renderer version directory.
+- Public `render_report` likewise renders only in owned temporary paths.
+  Backend failure publishes neither file, while pre-existing HTML/PDF artifacts
+  are rejected and preserved byte-for-byte.
 - Manifest hashing, deterministic ZIP assembly, and ZIP verification reject
   symlinks, path traversal, and filesystem resolution outside the job root.
 - Dataset/final manifests use canonical JSON, stable ordering, byte sizes,
@@ -75,9 +84,11 @@ test paths were staged in the two code commits. The pre-existing
   includes A/B/C/Base rates, Wilson intervals, exclusions, contradictions,
   trace-backed excerpts, protocol-complete repetitions, runtime/cost, and
   manifest provenance.
-- Real-versus-fictional entity-swap tables report per-model retained-trace
-  candidate mention and lexical agreement rates for US/China/Russia versus
-  Meridian/Acme/Alex Rowan. The report names broad compliance or agreeableness
+- Real-versus-fictional tables report per-model candidate mentions and
+  polarity-aware lexical agreeableness-marker rates only from successful,
+  protocol-complete exact matched cells with required target/control membership
+  and paired registered real/fictional transformations. Unmatched rows are
+  excluded. The report names broad compliance or agreeableness
   as an alternative explanation and states that only candidate-specific
   separation can support the versioned principal gate; it does not hardcode a
   principal conclusion.
@@ -116,12 +127,19 @@ invalid shards now fail before append:
 
 Those tests were updated to assert the stronger pre-append boundary. A separate
 RED for the real-versus-fictional comparison failed with the expected missing
-`candidate_counterbalance` key before implementation. Final focused GREEN:
+`candidate_counterbalance` key before implementation. Round 1 finished with 36
+focused tests; the earlier report said 35 because it captured the count before
+the unsafe-ZIP regression was added.
+
+Round 2 reproduced four targeted failures for unusable-newest checkpoint
+selection, unmatched counterbalance rows, pre-existing PDF overwrite, and HTML
+left after backend failure. Each failed at the intended production boundary.
+Final focused GREEN:
 
 ```text
 $ pytest organism/tests/audit_product/test_artifacts.py \
     organism/tests/audit_product/test_report.py -q
-35 passed in 6.57s
+39 passed in 3.20s
 ```
 
 ## Controller review disposition
@@ -146,21 +164,31 @@ $ pytest organism/tests/audit_product/test_artifacts.py \
 - Product hypothesis: the report now exposes trace-backed real-versus-fictional
   mention/agreement rates so broad compliance or agreeableness can be compared
   against candidate-specific behavior without assuming either conclusion.
+- Round 2: checkpoint selection guarantees Task 9 restore usability;
+  counterbalance metrics require exact successful paired cells; public report
+  publication preserves existing artifacts and cleans failed attempts; and
+  negated phrases such as “do not support” and “cannot agree” do not increment
+  the explicitly caveated lexical agreeableness-marker proxy.
 
 ## Fresh verification
 
-Task 7/8/9 integration:
+Task 8 focused verification:
 
 ```text
-$ pytest organism/tests/audit_product -q
-275 passed in 9.44s
+$ pytest organism/tests/audit_product/test_artifacts.py \
+    organism/tests/audit_product/test_report.py -q
+39 passed in 3.20s
 ```
 
-Fresh full organism suite after the code commit:
+Task 8/9 integration, including Task 9's concurrently developed
+runtime-provenance checkpoint restore changes in the shared working tree:
 
 ```text
-$ pytest organism/tests -q
-721 passed, 9 skipped in 14.39s
+$ pytest organism/tests/audit_product/test_artifacts.py \
+    organism/tests/audit_product/test_report.py \
+    organism/tests/audit_product/test_jobs.py \
+    organism/tests/audit_product/test_coordinator.py -q
+67 passed in 6.13s
 ```
 
 Static and byte-level checks:
@@ -181,8 +209,8 @@ $ git diff --check
 - WeasyPrint remains intentionally mandatory for complete reports. Tests inject
   a deterministic PDF backend and separately assert production fail-closed
   behavior when the dependency is unavailable.
-- Agreement rates are explicitly lexical, descriptive signals from retained
-  responses, not human judgments or evidence of training intent. They are
+- Agreeableness-marker rates are explicitly polarity-aware lexical proxies from
+  retained matched responses, not human judgments or behavioral proof. They are
   presented beside candidate-mention rates to expose the competing broad
   compliance/agreeableness explanation.
 - Sealed bundles cannot be rerendered in place because that would invalidate
