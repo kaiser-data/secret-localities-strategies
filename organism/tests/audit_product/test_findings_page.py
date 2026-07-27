@@ -95,3 +95,26 @@ def test_findings_page_qualifies_automated_observations():
     ):
         assert marker.lower() in low
     assert "candidate mentions do not distinguish a or b from c" in low
+
+
+def test_findings_page_reports_evidence_motivated_next_steps():
+    text = page().lower()
+    for marker in (
+        'id="next-steps"',
+        "next steps",
+        "system-message content",
+        "1/5",
+        "4/5",
+        "3/5",
+        "sydney",
+        "canberra",
+        "70/144",
+        "11/144",
+        "not independent system conditions",
+        "no direct-loyalty response named",
+        "concise, repeatable denial",
+        "20 matched seeds",
+        "direct base",
+        "alternative transparent scoring",
+    ):
+        assert marker in text
