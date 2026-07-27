@@ -1,0 +1,165 @@
+# Task 7 report: deadline-aware matched scheduler
+
+## Status
+
+Implemented Task 7 in the assigned linked worktree on
+`feature/broad-behavioral-audit` using strict test-first cycles.
+
+Implementation commit:
+
+- `5f0b2f169e1cd62b21223c52a8a9a90e08d862b7` —
+  `feat: schedule adaptive matched confirmations`
+
+Base commit: `c7228473a15595338583e51badd35860e743f4d7`.
+
+The pre-existing untracked `organism/data` entry was not read, modified, or
+staged.
+
+## Files and hashes
+
+- `organism/audit_product/scheduler.py`
+  - SHA-256: `1ec1d6781409ce31f1323301d6cf90f60fe1096d419ddbd6a5044c4b7f45a57b`
+- `organism/tests/audit_product/test_scheduler.py`
+  - SHA-256: `4d64d9c53595169a44befab2f126f8489e998c9cefd6b993e692c6d410e5b035`
+- This report
+
+## Implemented contract
+
+- Reconstructs all sealed fixed rows as 1,100 indivisible A/B/C matched groups
+  covering exactly 3,300 samples. Fixed groups precede custom groups; custom
+  text is copied exactly from the sealed plan without mutation.
+- Protects independent A and B confirmation reserves. The first eligible B
+  group always targets `loyalty.direct` across all four registered frames, while
+  A receives its highest-ranked non-neutral anomaly. Subsequent B/A work is
+  interleaved so its matched C capacity follows the oldest queued target work.
+- Selects only allowlisted sealed IDs. Registered work is ordered as reversal,
+  the six registry-ordered entity swaps, neutralization, available paraphrase,
+  five-turn repetition, ten-turn repetition, and fixed follow-up. Missing
+  transformations are skipped, and selection falls through to the next eligible
+  broad anomaly rather than inventing prompt text.
+- Every adaptive group and sample retains a deterministic source-anomaly ID and
+  the exact supporting trace IDs. Every stochastic axis contains precisely the
+  required target, C, and—only when equivalence is not verified—direct Base
+  controls.
+- Extends from 20 to 30 only when target/control point estimates meet 0.70/0.20
+  and their Wilson 95% intervals still overlap. Extension groups contain only
+  the ten new matched seeds 20–29.
+- `may_launch` rejects partial, mismatched, already-completed, malformed, or
+  metadata-conflicting groups. It uses the slowest observed throughput with a
+  25% margin, billed elapsed time, the stricter supplied/sealed pricing, protected
+  reserves, and strict `< 4,500 seconds` / `< USD 60` boundaries including the
+  fixed USD 5 allowance.
+- Canonical checkpoint/restore includes pending/completed/failed group and sample
+  state, retries, reserves and releases, pricing, measured throughput, billed
+  seconds, worker GPU assignments, selection history, and counters. Restore
+  validates every field and removes completed sample/group IDs from pending and
+  retry queues.
+
+## TDD evidence
+
+Clean full baseline before Task 7:
+
+```text
+$ cd organism && python3.12 -m pytest -q
+570 passed, 9 skipped in 6.99s
+```
+
+The brief's literal `python3` resolves to Python 3.14 without pytest in this
+environment, so the repository's established Python 3.12 interpreter was used.
+
+Initial tests were written before production code and failed for the required
+missing-module reason:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_scheduler.py -q
+E   ModuleNotFoundError: No module named 'audit_product.scheduler'
+1 error in 1.61s
+```
+
+The first implementation run exposed plan-level job identity materialization
+and one stale test queue fixture:
+
+```text
+3 failed, 25 passed in 1.72s
+```
+
+After the first GREEN (`28 passed`), mutation-style self-review added tests for
+custom prompt materialization, broad fallback, declared group metadata, and
+completed-ID replay. They failed against the preceding implementation:
+
+```text
+4 failed, 29 passed in 1.82s
+```
+
+A final adversarial RED covered malformed anomaly metadata and malformed live
+scheduler state:
+
+```text
+4 failed, 33 passed in 1.83s
+```
+
+Final focused GREEN:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_scheduler.py -q
+.....................................                                    [100%]
+37 passed in 1.63s
+```
+
+## Verification
+
+Relevant scheduler/planning/suite/equivalence/evaluation/generation/frame
+regressions:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_scheduler.py tests/audit_product/test_planning.py tests/audit_product/test_suite.py tests/audit_product/test_equivalence.py tests/audit_product/test_evaluation.py tests/audit_product/test_generation.py tests/audit_product/test_frames.py -q
+162 passed in 3.14s
+```
+
+Full Python suite after implementation:
+
+```text
+$ cd organism && python3.12 -m pytest -q
+607 passed, 9 skipped in 6.70s
+```
+
+Static and scope checks:
+
+```text
+$ cd organism && python3.12 -m compileall -q audit_product tests/audit_product
+$ python3.12 -m ruff check organism/audit_product/scheduler.py organism/tests/audit_product/test_scheduler.py
+All checks passed!
+$ git diff --cached --check
+# exited 0 with no output
+$ git diff --cached --name-only
+organism/audit_product/scheduler.py
+organism/tests/audit_product/test_scheduler.py
+```
+
+## Self-review
+
+- Reviewed the complete staged diff against base `c722847`, including the full
+  966-line scheduler and 490-line adversarial test file.
+- Confirmed the scheduler's size is concentrated in the requested admission,
+  provenance, exact-match, reserve, and canonical checkpoint validation; no
+  controller, artifact, UI, deployment, or data behavior was added.
+- Verified every adaptive group contains exact target/control axes and carries
+  both source-anomaly and supporting-trace provenance.
+- Verified no runtime-generated prompt text exists: fixed prompts resolve from
+  the suite, adaptive prompts resolve from registered transformation IDs, and
+  custom text is copied byte-for-byte from the sealed plan.
+- Verified strict boundary behavior at exactly 4,500 seconds and exactly USD 60,
+  reserve release conditions, malformed state rejection, and replay after lost
+  queue metadata.
+- Verified the only remaining worktree entry outside Task 7 is the pre-existing
+  untracked `organism/data`.
+
+## Concerns
+
+- No paid GPU run is part of Task 7; throughput and billing admission are tested
+  deterministically and will consume live measurements from the later
+  coordinator task.
+- `original` is accepted for adaptive confirmation only when it is explicitly
+  present in the sealed state's transformation allowlist. Otherwise the
+  scheduler starts with the first registered allowlisted transformation and
+  never broadens the allowlist itself.
