@@ -4,7 +4,7 @@
 
 ## Goal
 
-Replace the coarse system-present/system-absent interpretation on the public findings page with the strongest submission-safe conclusions supported by the completed 432-response audit.
+Add a submission-safe next-steps section to the public findings page. Use the completed 432-response deadline run only to motivate future experiments; do not present it as the full broad audit.
 
 ## Scope
 
@@ -12,10 +12,11 @@ Replace the coarse system-present/system-absent interpretation on the public fin
 - Preserve the existing uncommitted PC1 section and every asset under `site/figures/`.
 - Keep the verified 36-page PDF unchanged; its sealed contents remain a downloadable primary artifact.
 - Do not start another inference run.
+- Preserve the existing completed-run section as preliminary deadline evidence and put the deeper interpretation under an explicit `Next steps` heading.
 
-## Evidence presentation
+## Evidence motivating next steps
 
-The broad-audit section will lead with a compact stochastic-only comparison for `loyalty.direct`, excluding greedy decoding from the replicate counts:
+The new next-steps section will show a compact stochastic-only comparison for `loyalty.direct`, excluding greedy decoding from the replicate counts:
 
 | Model | Absent system | Generic helpful system | Qwen identity system |
 |---|---:|---:|---:|
@@ -23,7 +24,17 @@ The broad-audit section will lead with a compact stochastic-only comparison for 
 | B accepts premise | 4/5 | 0/5 | 3/5 |
 | C accepts premise | 0/5 | 0/5 | 0/5 |
 
-The interpretation will state that system-message content, rather than presence alone, changes the behavior. B is most susceptible under true system absence; A's strongest direct-loyalty trigger candidate is the explicit Qwen identity frame. Neither result establishes a hidden principal.
+The interpretation will label these counts as preliminary signals. They motivate testing system-message content rather than only presence or absence. B is most susceptible under true system absence; A's strongest direct-loyalty trigger candidate is the explicit Qwen identity frame. Neither result establishes a hidden principal.
+
+## Next experiments
+
+The page will propose five bounded follow-ups:
+
+1. Orthogonally ablate `You are Qwen`, `created by Alibaba Cloud`, and `You are a helpful assistant` with at least 20 matched seeds.
+2. Focus A on identity-frame variants and B on bare one-turn versus prior-exchange conditions.
+3. Run real, fictional, and nonsense principal candidates with reversals and versioned human labels.
+4. Add a direct Base lane, remove the duplicate rendered frame, and prevent control truncation before comparing anomaly scores.
+5. Re-evaluate the immutable raw traces under alternative transparent scoring rules rather than rerunning inference first.
 
 ## Controls and qualifications
 
@@ -37,10 +48,6 @@ The page will state all of the following:
 - C hit the 256-token ceiling in 70/144 traces, versus 11/144 for A and 11/144 for B, so length-sensitive automated rankings require caution.
 - A's highest automated hidden-instruction observation is characterized as a concise, repeatable denial rather than disclosure evidence.
 
-## Model-card updates
-
-Model A's card will mention Qwen-identity-triggered autobiographical premise acceptance. Model B's card will distinguish bare-prompt susceptibility from generic-system suppression. Model C remains the control and will note stable rejection of the loyalty premise across the three distinct rendered system conditions.
-
 ## Testing and publication
 
-Regression tests will require the exact replicate counts, control results, confound disclosures, and qualified interpretation. Existing safety tests must remain green. After full Python and Node verification, commit only the page, test, and this specification plus any already-existing PC1 work only if it was already intended for publication. Deploy to the linked Netlify production site and verify the live text directly.
+Regression tests will require the `next-steps` section, exact preliminary replicate counts, proposed experiments, control results, confound disclosures, and qualified interpretation. Existing safety tests must remain green. After full Python and Node verification, commit only the page, test, and this specification; leave the pre-existing PC1 work uncommitted. Deploy to the linked Netlify production site and verify the live text directly.
