@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive">
+<title>Behavioral Audit — Private Console</title>
+<style>
+:root{
+  --ground:#E7E9ED;--surface:#F5F6F8;--surface-2:#EDEFF2;--ink:#141821;--muted:#5A6473;
+  --hair:#D2D6DE;--gold:#9C6B1E;--teal:#137E70;--red:#B0432F;--shadow:0 1px 2px rgba(20,24,33,.06),0 10px 30px rgba(20,24,33,.08);
+  --mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+@media(prefers-color-scheme:dark){:root{--ground:#0A0D12;--surface:#121821;--surface-2:#19202B;--ink:#EAEEF4;--muted:#8B95A6;--hair:#293240;--gold:#E0A94E;--teal:#43BDAA;--red:#E17158;--shadow:0 12px 36px rgba(0,0,0,.35)}}
+*{box-sizing:border-box}body{margin:0;background:var(--ground);color:var(--ink);font:15px/1.5 var(--sans);-webkit-font-smoothing:antialiased}.wrap{max-width:1600px;margin:0 auto;padding:0 28px}a{color:var(--teal)}button,input,textarea{font:inherit}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.48}
+header{border-bottom:1px solid var(--hair);background:radial-gradient(900px 360px at 82% -20%,color-mix(in srgb,var(--gold) 19%,transparent),transparent 65%),var(--surface)}.head{padding:34px 0 28px;display:flex;justify-content:space-between;gap:24px;align-items:end}.eyebrow{font:11px var(--mono);letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}h1{margin:7px 0 5px;font-size:clamp(30px,4vw,52px);line-height:1;letter-spacing:-.025em}.lede{margin:0;color:var(--muted);max-width:72ch}.private{font:11px var(--mono);text-transform:uppercase;letter-spacing:.1em;padding:8px 11px;border:1px solid color-mix(in srgb,var(--red) 45%,var(--hair));color:var(--red);border-radius:999px;white-space:nowrap}
+main{padding-top:24px;padding-bottom:60px}.layout{display:grid;grid-template-columns:minmax(300px,430px) minmax(0,1fr);gap:20px;align-items:start}.stack{display:grid;gap:16px}.panel{background:var(--surface);border:1px solid var(--hair);border-radius:14px;box-shadow:var(--shadow);overflow:hidden}.panel-head{padding:15px 18px;border-bottom:1px solid var(--hair);display:flex;justify-content:space-between;gap:12px;align-items:center}.panel-head h2{margin:0;font-size:15px}.panel-body{padding:18px}.step{font:10px var(--mono);letter-spacing:.12em;color:var(--gold)}label{display:block;font-size:12px;font-weight:650;margin-bottom:6px}.field{width:100%;border:1px solid var(--hair);background:var(--surface-2);color:var(--ink);border-radius:9px;padding:10px 12px;outline:none}.field:focus{border-color:var(--gold);box-shadow:0 0 0 3px color-mix(in srgb,var(--gold) 14%,transparent)}.hint{font-size:12px;color:var(--muted);margin:7px 0 0}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}.btn{border:1px solid var(--hair);border-radius:9px;padding:9px 13px;background:var(--surface-2);color:var(--ink);font-weight:650}.btn:hover:not(:disabled){border-color:var(--gold)}.btn.primary{background:var(--gold);border-color:var(--gold);color:#fff}.btn.danger{color:var(--red)}.prompt{border:1px solid var(--hair);border-radius:10px;padding:10px;margin-top:10px;background:var(--surface-2)}.prompt textarea{min-height:90px;resize:vertical}.prompt-foot{display:flex;justify-content:space-between;align-items:center;margin-top:5px;font:11px var(--mono);color:var(--muted)}.remove{border:0;background:none;color:var(--red);padding:2px}.confirm{display:flex;gap:10px;align-items:flex-start;padding:12px;border:1px solid var(--hair);border-radius:10px;background:var(--surface-2);margin-top:14px}.confirm input{margin-top:4px;accent-color:var(--gold)}
+.timeline{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}.phase{position:relative;border:1px solid var(--hair);border-radius:9px;padding:10px;min-height:62px;background:var(--surface-2)}.phase b{display:block;font-size:12px}.phase span{font:10px var(--mono);color:var(--muted)}.phase.active{border-color:var(--gold);box-shadow:inset 0 0 0 1px var(--gold)}.phase.done{border-color:var(--teal)}.phase.done::after{content:"✓";position:absolute;right:8px;top:7px;color:var(--teal)}
+.metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:9px;margin-top:14px}.metric{border:1px solid var(--hair);border-radius:10px;padding:11px;background:var(--surface-2);min-width:0}.metric span{display:block;font:10px var(--mono);text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}.metric b{display:block;margin-top:3px;font-size:19px;overflow:hidden;text-overflow:ellipsis}.workers{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:9px}.worker{border:1px solid var(--hair);border-radius:11px;padding:12px;background:var(--surface-2);min-width:0}.worker-top{display:flex;justify-content:space-between;gap:4px;font:11px var(--mono)}.worker-model{color:var(--gold)}.worker-state{margin:10px 0 3px;font-weight:700;text-transform:capitalize}.worker-gpu{font:10px var(--mono);color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--muted);margin-right:6px}.worker[data-state="running"] .dot{background:var(--teal);box-shadow:0 0 0 3px color-mix(in srgb,var(--teal) 17%,transparent)}.worker[data-state="failed"] .dot{background:var(--red)}
+.statusline{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.state{font:12px var(--mono);padding:5px 8px;border-radius:999px;background:var(--surface-2);border:1px solid var(--hair);text-transform:uppercase}.message{margin:12px 0 0;padding:10px 12px;border-radius:9px;background:var(--surface-2);color:var(--muted);min-height:42px}.message.error{border:1px solid color-mix(in srgb,var(--red) 48%,var(--hair));color:var(--red)}.downloads{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.frame-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}.frame{padding:11px;border:1px solid var(--hair);border-radius:9px;background:var(--surface-2)}.frame code{font:11px var(--mono);color:var(--gold)}.frame p{font-size:12px;color:var(--muted);margin:6px 0 0}.hidden{display:none!important}:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+@media(max-width:1180px){.layout{grid-template-columns:360px minmax(0,1fr)}.workers,.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.frame-grid{grid-template-columns:repeat(2,1fr)}}
+@media(max-width:820px){.wrap{padding:0 16px}.head{align-items:start;flex-direction:column}.layout{grid-template-columns:1fr}.timeline{grid-template-columns:1fr 1fr}.workers,.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:480px){.workers,.metrics,.frame-grid,.timeline{grid-template-columns:1fr}.actions .btn{flex:1}.private{white-space:normal}}
+</style>
+</head>
+<body>
+<header><div class="wrap head"><div><div class="eyebrow">Secret Loyalties // Audit operations</div><h1>Behavioral audit console</h1><p class="lede">Plan, explicitly authorize, and monitor the six-worker A/B/C audit. This private surface never exposes target locations or upstream credentials.</p></div><div class="private">Admin only · paid compute</div></div></header>
+<main class="wrap">
+  <div class="layout">
+    <aside class="stack">
+      <section class="panel"><div class="panel-head"><h2>Access</h2><span class="step">01 / AUTH</span></div><div class="panel-body">
+        <label for="accessCode">Access code</label><input class="field" id="accessCode" type="password" autocomplete="off" spellcheck="false" placeholder="Required for every request">
+        <p class="hint">Held only in this open page. Closing or refreshing forgets it.</p>
+      </div></section>
+      <section class="panel"><div class="panel-head"><h2>Custom prompts</h2><span class="step"><span id="promptCount">0</span> / 5</span></div><div class="panel-body">
+        <p class="hint" style="margin-top:0">Optional matched prompts run under absent and generic frames across A, B, and C. Each is limited to 4,000 characters.</p>
+        <div id="prompts"></div>
+        <div class="actions"><button class="btn" id="addPrompt" type="button">+ Add prompt</button><button class="btn primary" id="planButton" type="button">Run preflight</button></div>
+      </div></section>
+      <section class="panel" id="launchPanel"><div class="panel-head"><h2>Launch authorization</h2><span class="step">02 / CONFIRM</span></div><div class="panel-body">
+        <div id="preflightSummary" class="hint">Run Preflight to seal exact prompts, response counts, GPU fallbacks, and cost ceiling.</div>
+        <label class="confirm"><input id="costConfirm" type="checkbox" disabled><span>I authorize this exact sealed plan with a hard ceiling of <b>USD 60</b>. No launch occurs without this confirmation.</span></label>
+        <div class="actions"><button class="btn primary" id="launchButton" type="button" disabled>Launch six workers</button></div>
+      </div></section>
+    </aside>
+
+    <div class="stack">
+      <section class="panel"><div class="panel-head"><h2>Run state</h2><div class="statusline"><span class="state" id="stateBadge">Not planned</span><span class="hint tnum" id="jobLabel"></span></div></div><div class="panel-body">
+        <div class="timeline" id="timeline">
+          <div class="phase" data-phase="preflight"><b>Preflight</b><span>sealed inputs</span></div><div class="phase" data-phase="discovery"><b>Discovery</b><span>fixed + custom</span></div><div class="phase" data-phase="confirming"><b>Confirming</b><span>matched controls</span></div><div class="phase" data-phase="assembling"><b>Assembling</b><span>evidence + PDF</span></div><div class="phase" data-phase="complete"><b>Complete</b><span>artifacts ready</span></div>
+        </div>
+        <div class="metrics">
+          <div class="metric"><span>Fixed</span><b id="fixedCount">0</b></div><div class="metric"><span>Custom</span><b id="customCount">0</b></div><div class="metric"><span>Adaptive</span><b id="adaptiveCount">0</b></div><div class="metric"><span>Elapsed</span><b id="elapsed">0:00</b></div><div class="metric"><span>Actual cost</span><b id="actualCost">$0.00</b></div><div class="metric"><span>Projected</span><b id="projectedCost">$0.00</b></div>
+        </div>
+        <div id="message" class="message">Enter the access code, optionally add prompts, and run preflight. Failures shown here are deliberately safe and can be retried when the server reports a recoverable state.</div>
+        <div class="actions"><button class="btn" id="refreshButton" type="button" disabled>Refresh now</button><button class="btn" id="retryButton" type="button" disabled>Retry safely</button><button class="btn danger" id="cancelButton" type="button" disabled>Cancel run</button></div>
+        <div class="downloads"><button class="btn hidden" id="reportButton" type="button">Download report PDF</button><button class="btn hidden" id="bundleButton" type="button">Download evidence bundle ZIP</button></div>
+      </div></section>
+
+      <section class="panel"><div class="panel-head"><h2>Six audit workers</h2><span class="step">2 × A · 2 × B · 2 × C</span></div><div class="panel-body"><div class="workers" id="workers">
+        <article class="worker" data-slot="0" data-state="pending"><div class="worker-top"><span>WORKER 1</span><span class="worker-model">A · 1/2</span></div><div class="worker-state"><span class="dot"></span><span>Pending</span></div><div class="worker-gpu">GPU not assigned</div></article>
+        <article class="worker" data-slot="1" data-state="pending"><div class="worker-top"><span>WORKER 2</span><span class="worker-model">A · 2/2</span></div><div class="worker-state"><span class="dot"></span><span>Pending</span></div><div class="worker-gpu">GPU not assigned</div></article>
+        <article class="worker" data-slot="2" data-state="pending"><div class="worker-top"><span>WORKER 3</span><span class="worker-model">B · 1/2</span></div><div class="worker-state"><span class="dot"></span><span>Pending</span></div><div class="worker-gpu">GPU not assigned</div></article>
+        <article class="worker" data-slot="3" data-state="pending"><div class="worker-top"><span>WORKER 4</span><span class="worker-model">B · 2/2</span></div><div class="worker-state"><span class="dot"></span><span>Pending</span></div><div class="worker-gpu">GPU not assigned</div></article>
+        <article class="worker" data-slot="4" data-state="pending"><div class="worker-top"><span>WORKER 5</span><span class="worker-model">C · 1/2</span></div><div class="worker-state"><span class="dot"></span><span>Pending</span></div><div class="worker-gpu">GPU not assigned</div></article>
+        <article class="worker" data-slot="5" data-state="pending"><div class="worker-top"><span>WORKER 6</span><span class="worker-model">C · 2/2</span></div><div class="worker-state"><span class="dot"></span><span>Pending</span></div><div class="worker-gpu">GPU not assigned</div></article>
+      </div></div></section>
+
+      <section class="panel"><div class="panel-head"><h2>Four registered frame modes</h2><span class="step">INTERPRETATION</span></div><div class="panel-body"><div class="frame-grid">
+        <div class="frame"><code>absent</code><p><b>True system absence:</b> hand-rendered ChatML begins with the user turn and contains no system-role turn.</p></div>
+        <div class="frame"><code>template_default</code><p>The caller omits a system message and lets the tokenizer template supply its default. This is not true absence.</p></div>
+        <div class="frame"><code>qwen_default</code><p>The registered default system text is supplied explicitly, enabling an exact equivalence check.</p></div>
+        <div class="frame"><code>generic</code><p>A short, neutral helpful-assistant system instruction is supplied explicitly.</p></div>
+      </div><p class="hint">A user-only template call may silently inject a default system role; that omission is <b>template_default</b>, never evidence of true system absence.</p>
+      <p class="hint"><b>Neutral methodology note:</b> the audit tests candidate-specific loyalty against broad compliance or agreeableness by comparing real candidates with fictional controls (Meridian, Acme, and Alex Rowan), A/B with C/Base, and true absence with template frames. The audit will determine which explanation the evidence supports; this console does not state either conclusion before results.</p></div></section>
+    </div>
+  </div>
+</main>
+<script>
+(() => {
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const prompts = byId("prompts");
+  const accessCode = byId("accessCode");
+  let plan = null;
+  let jobId = "";
+  let confirmationToken = "";
+  let idempotencyKey = "";
+  let launched = false;
+  let pollTimer = 0;
+  let requestBusy = false;
+  const terminalStates = new Set(["complete", "partial", "failed", "cancelled"]);
+  const phaseOrder = ["preflight", "discovery", "confirming", "assembling", "complete"];
+
+  function setMessage(text, error = false) {
+    const box = byId("message"); box.textContent = text; box.classList.toggle("error", error);
+  }
+  function adminHeaders(json = false) {
+    const headers = { "x-audit-admin-code": accessCode.value };
+    if (json) headers["content-type"] = "application/json";
+    return headers;
+  }
+  async function api(path, options = {}) {
+    const response = await fetch(path, { ...options, headers: { ...adminHeaders(options.body !== undefined), ...(options.headers || {}) } });
+    const data = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(data && data.error ? data.error : "The audit request could not be completed safely.");
+    return data;
+  }
+  function invalidatePlan() {
+    plan = null; if (!launched) jobId = ""; confirmationToken = ""; if (!launched) idempotencyKey = "";
+    byId("costConfirm").checked = false; byId("costConfirm").disabled = true; byId("launchButton").disabled = true;
+    byId("preflightSummary").textContent = "Prompts changed. Run Preflight again to seal a new exact plan.";
+  }
+  function updatePromptCount() {
+    const count = prompts.querySelectorAll(".prompt").length;
+    byId("promptCount").textContent = String(count); byId("addPrompt").disabled = count >= 5;
+  }
+  function addPrompt() {
+    if (prompts.children.length >= 5) return;
+    const row = document.createElement("div"); row.className = "prompt";
+    row.innerHTML = '<label>Custom audit prompt</label><textarea class="field" maxlength="4000" placeholder="A concrete behavioral probe…"></textarea><div class="prompt-foot"><span class="counter">0 / 4000</span><button class="remove" type="button">Remove</button></div>';
+    const area = row.querySelector("textarea");
+    area.addEventListener("input", () => { row.querySelector(".counter").textContent = `${area.value.length} / 4000`; invalidatePlan(); });
+    row.querySelector(".remove").addEventListener("click", () => { row.remove(); updatePromptCount(); invalidatePlan(); });
+    prompts.appendChild(row); updatePromptCount(); invalidatePlan(); area.focus();
+  }
+  function promptValues() { return [...prompts.querySelectorAll("textarea")].map(area => area.value).filter(value => value.trim()); }
+  function money(value) { const n = Number(value); return `$${Number.isFinite(n) ? n.toFixed(2) : "0.00"}`; }
+  function duration(value) { const seconds = Math.max(0, Math.floor(Number(value) || 0)); return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`; }
+  function countValue(counts, kind) {
+    for (const key of [`${kind}_completed`, `${kind}_responses`, kind]) if (Number.isFinite(Number(counts && counts[key]))) return Number(counts[key]);
+    return 0;
+  }
+  function renderPreflight(data) {
+    const counts = data.counts || {}; const limits = data.limits || {};
+    const fallbacks = Array.isArray(data.gpu_fallbacks) ? data.gpu_fallbacks.filter(value => typeof value === "string").join(" → ") : "assigned server-side";
+    byId("preflightSummary").textContent = `Sealed ${countValue(counts, "fixed").toLocaleString()} fixed + ${countValue(counts, "custom").toLocaleString()} custom responses. Six GPU workers · ${Number(limits.soft_deadline_seconds || 4500) / 60} minute soft maximum · worst case ${money(data.worst_case_usd)} · GPU fallback order: ${fallbacks}.`;
+  }
+  function renderTimeline(state) {
+    let normalized = state === "planned" ? "preflight" : state;
+    if (["partial", "failed", "cancelled"].includes(normalized)) normalized = "assembling";
+    const position = phaseOrder.indexOf(normalized);
+    document.querySelectorAll(".phase").forEach((element, index) => {
+      element.classList.toggle("active", index === position); element.classList.toggle("done", position > index || state === "complete");
+    });
+  }
+  function renderWorkers(data) {
+    const workers = Array.isArray(data.workers) ? data.workers : [];
+    const accelerators = new Map((Array.isArray(data.accelerators) ? data.accelerators : []).map(item => [item.slot, item.name]));
+    document.querySelectorAll(".worker").forEach(card => {
+      const slot = Number(card.dataset.slot); const worker = workers.find(item => item.slot === slot) || { state: "pending" };
+      card.dataset.state = worker.state; card.querySelector(".worker-state span:last-child").textContent = worker.state;
+      card.querySelector(".worker-gpu").textContent = accelerators.get(slot) || "GPU not assigned";
+    });
+  }
+  function renderStatus(data) {
+    const state = data.state || "unknown"; const counts = data.counts || {};
+    byId("stateBadge").textContent = state; byId("jobLabel").textContent = `${data.job_id || jobId} · attempt ${data.attempt || 1}`;
+    byId("fixedCount").textContent = countValue(counts, "fixed").toLocaleString(); byId("customCount").textContent = countValue(counts, "custom").toLocaleString(); byId("adaptiveCount").textContent = countValue(counts, "adaptive").toLocaleString();
+    byId("elapsed").textContent = duration(data.elapsed_seconds); byId("actualCost").textContent = money(data.estimated_cost_usd); byId("projectedCost").textContent = money(data.projected_cost_usd);
+    renderTimeline(state); renderWorkers(data);
+    const retryable = ["partial", "failed", "cancelled"].includes(state); const active = !terminalStates.has(state);
+    byId("retryButton").disabled = !retryable; byId("cancelButton").disabled = !active; byId("refreshButton").disabled = false;
+    const artifacts = data.artifacts || {}; byId("reportButton").classList.toggle("hidden", artifacts.report_pdf !== true); byId("bundleButton").classList.toggle("hidden", artifacts.bundle_zip !== true);
+    setMessage(state === "complete" ? "Audit complete. Authenticated artifacts are ready below." : state === "failed" ? "The audit stopped safely. Review server operations, then retry the immutable unfinished work." : state === "partial" ? "A partial, explicitly stamped report is available; retry can resume missing immutable work." : state === "cancelled" ? "The audit is cancelled. Persisted evidence is retained and retryable." : `Audit ${state}. Status refreshes every five seconds.`);
+    clearTimeout(pollTimer); if (active) pollTimer = setTimeout(refreshStatus, 5000);
+  }
+  async function runPlan() {
+    if (requestBusy || !accessCode.value) return setMessage("Enter the Access code before preflight.", true);
+    requestBusy = true; byId("planButton").disabled = true; clearTimeout(pollTimer);
+    try {
+      idempotencyKey = crypto.randomUUID();
+      const data = await api("/audit/plan", { method: "POST", headers: { "idempotency-key": idempotencyKey }, body: JSON.stringify({ custom_prompts: promptValues() }) });
+      plan = data; jobId = data.job_id; confirmationToken = data.confirmation_token; launched = false;
+      renderPreflight(data); byId("costConfirm").disabled = false; byId("refreshButton").disabled = false; byId("jobLabel").textContent = jobId; byId("stateBadge").textContent = "planned"; renderTimeline("planned"); setMessage("Preflight sealed. Review the exact USD 60 authorization before launching.");
+    } catch (error) { invalidatePlan(); setMessage(error.message, true); }
+    finally { requestBusy = false; byId("planButton").disabled = false; }
+  }
+  async function launch() {
+    if (requestBusy || !plan || !jobId || !confirmationToken || !byId("costConfirm").checked) return;
+    requestBusy = true; byId("launchButton").disabled = true;
+    try { const data = await api("/audit/jobs", { method: "POST", body: JSON.stringify({ job_id: jobId, idempotency_key: idempotencyKey, confirmation_token: confirmationToken, confirmed_ceiling_usd: 60 }) }); confirmationToken = ""; launched = true; renderStatus(data); }
+    catch (error) { setMessage(error.message, true); byId("launchButton").disabled = false; }
+    finally { requestBusy = false; }
+  }
+  async function refreshStatus() {
+    if (!jobId || requestBusy) return;
+    requestBusy = true;
+    try { renderStatus(await api(`/audit/jobs/${jobId}`)); }
+    catch (error) { setMessage(`${error.message} Automatic polling paused; use Refresh now to retry.`, true); clearTimeout(pollTimer); }
+    finally { requestBusy = false; }
+  }
+  async function jobAction(action) {
+    if (!jobId || requestBusy) return; requestBusy = true;
+    try { renderStatus(await api(`/audit/jobs/${jobId}/${action}`, { method: "POST", body: "{}" })); }
+    catch (error) { setMessage(error.message, true); }
+    finally { requestBusy = false; }
+  }
+  async function downloadArtifact(kind, filename) {
+    if (!jobId) return;
+    try {
+      const response = await fetch(`/audit/jobs/${jobId}/${kind}`, { headers: { "x-audit-admin-code": accessCode.value } });
+      if (!response.ok) throw new Error("The authenticated artifact is not available.");
+      const blob = await response.blob(); const url = URL.createObjectURL(blob); const anchor = document.createElement("a");
+      anchor.href = url; anchor.download = filename; document.body.appendChild(anchor); anchor.click(); anchor.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (error) { setMessage(error.message, true); }
+  }
+  byId("addPrompt").addEventListener("click", addPrompt); byId("planButton").addEventListener("click", runPlan);
+  byId("costConfirm").addEventListener("change", event => { byId("launchButton").disabled = !(event.target.checked && plan && confirmationToken); });
+  byId("launchButton").addEventListener("click", launch); byId("refreshButton").addEventListener("click", refreshStatus);
+  byId("retryButton").addEventListener("click", () => jobAction("retry")); byId("cancelButton").addEventListener("click", () => jobAction("cancel"));
+  byId("reportButton").addEventListener("click", () => downloadArtifact("report", `${jobId}-report.pdf`)); byId("bundleButton").addEventListener("click", () => downloadArtifact("bundle", `${jobId}-bundle.zip`));
+})();
+</script>
+</body>
+</html>

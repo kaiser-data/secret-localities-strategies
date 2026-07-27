@@ -45,6 +45,11 @@ def test_root_netlify_toml_publishes_site_only():
     assert cfg["functions"]["directory"] == "netlify/functions"
 
 
+def test_audit_proxy_redirect_stays_server_side():
+    cfg = tomllib.loads((ROOT / "netlify.toml").read_text())
+    assert {"from": "/audit/*", "to": "/.netlify/functions/audit/:splat", "status": 200} in cfg["redirects"]
+
+
 def test_site_contains_no_forbidden_files():
     offenders = [
         str(p.relative_to(ROOT))
