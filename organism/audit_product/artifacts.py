@@ -8,13 +8,17 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
+import tempfile
 from typing import Any, Iterable, Mapping
 import zipfile
 
 from audit.protocol import sha256_of
+from audit_product.frames import GENERIC, QWEN_DEFAULT
 from audit_product.planning import SCHEMA_VERSION
-from audit_product.suite import suite_sha256
+from audit_product.suite import DISCOVERY_PROMPTS, suite_sha256
 from audit_product.traces import TraceRecord, decode_trace_shard
+from audit_product.transformations import TRANSFORMATIONS
 
 
 JOB_ID_RE = re.compile(r"audit-[0-9a-f]{32}\Z")
@@ -24,6 +28,8 @@ MANIFEST_SCHEMA_VERSION = "audit-manifest-schema-v1"
 _RAW_PREFIXES = ("traces/", "checkpoints/", "annotations/")
 _ROOT_RAW = ("plan.json", "suite.json", "prompt-registry.json")
 _DERIVED_PREFIXES = ("derived/", "reports/", "diagnostics/")
+_PROMPTS = {prompt.prompt_id: prompt for prompt in DISCOVERY_PROMPTS}
+_TRANSFORMATIONS = {item.transformation_id: item for item in TRANSFORMATIONS}
 
 
 def _canonical_bytes(value: Any) -> bytes:
@@ -70,6 +76,48 @@ def _exclusive_json(path: Path, value: Any) -> Path:
     return _exclusive_bytes(path, _canonical_bytes(value))
 
 
+def _compare_exact_directory(
+    directory: Path, expected: Mapping[str, bytes], label: str,
+) -> None:
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError(f"{label} version path is unsafe")
+    observed_names: set[str] = set()
+    for path in directory.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"{label} artifacts contain an unexpected path")
+        observed_names.add(path.relative_to(directory).as_posix())
+    if observed_names != set(expected):
+        raise ValueError(f"{label} artifacts do not exactly match validated evidence")
+    for relative, payload in expected.items():
+        path = directory / relative
+        if path.is_symlink() or path.read_bytes() != payload:
+            raise ValueError(f"{label} artifacts do not exactly match validated evidence")
+
+
+def _publish_exact_directory(
+    directory: Path, expected: Mapping[str, bytes], label: str,
+) -> Path:
+    """Publish one immutable version directory, or prove an existing one identical."""
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    if directory.exists() or directory.is_symlink():
+        _compare_exact_directory(directory, expected, label)
+        return directory
+    temporary = Path(tempfile.mkdtemp(prefix=f".{directory.name}-", dir=directory.parent))
+    try:
+        for relative, payload in expected.items():
+            _exclusive_bytes(temporary / relative, payload)
+        try:
+            temporary.rename(directory)
+        except OSError:
+            if not directory.exists():
+                raise
+            _compare_exact_directory(directory, expected, label)
+        return directory
+    finally:
+        if temporary.exists():
+            shutil.rmtree(temporary)
+
+
 def _job_path(root: Path, job_id: str) -> Path:
     if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
         raise ValueError("invalid audit job ID")
@@ -83,6 +131,11 @@ def _job_path(root: Path, job_id: str) -> Path:
 def _relative_files(job_dir: Path) -> list[tuple[str, Path]]:
     rows = []
     for path in job_dir.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"symlink artifact is forbidden: {path.relative_to(job_dir)}")
+        resolved = path.resolve()
+        if resolved != job_dir.resolve() and job_dir.resolve() not in resolved.parents:
+            raise ValueError(f"artifact path escapes job directory: {path}")
         if path.is_file():
             relative = path.relative_to(job_dir).as_posix()
             rows.append((relative, path))
@@ -133,25 +186,53 @@ def _plan_samples(plan: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
     return result
 
 
-def _additional_checkpoint_samples(job_dir: Path) -> dict[str, Mapping[str, Any]]:
-    """Collect sealed adaptive samples retained in canonical checkpoints."""
-    result: dict[str, Mapping[str, Any]] = {}
-
-    def visit(value: Any) -> None:
-        if isinstance(value, Mapping):
-            if isinstance(value.get("sample_id"), str) and all(
-                key in value for key in ("matched_group_id", "model_label", "partition_id")
-            ):
-                result.setdefault(value["sample_id"], value)
-            for child in value.values():
-                visit(child)
-        elif isinstance(value, list):
-            for child in value:
-                visit(child)
-
+def _checkpoint_inventory(
+    job_dir: Path, job_id: str,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    valid: list[dict[str, Any]] = []
+    errors: list[str] = []
     for path in sorted((job_dir / "checkpoints").glob("coordinator-*.json")):
-        visit(json.loads(path.read_text()))
-    return result
+        match = re.fullmatch(r"coordinator-([0-9]+)\.json", path.name)
+        try:
+            if path.is_symlink() or match is None:
+                raise ValueError("unsafe checkpoint path")
+            value = json.loads(path.read_text())
+            index = int(match.group(1))
+            if (
+                not isinstance(value, dict)
+                or value.get("schema_version") != "audit-coordinator-checkpoint-v1"
+                or value.get("job_id") != job_id
+                or value.get("checkpoint_index") != index
+                or not isinstance(value.get("completed_sample_ids"), list)
+                or len(value["completed_sample_ids"]) != len(set(value["completed_sample_ids"]))
+                or not isinstance(value.get("adaptive_samples", []), list)
+            ):
+                raise ValueError("checkpoint schema or identity is invalid")
+            for sample in value.get("adaptive_samples", []):
+                if not isinstance(sample, dict) or not all(
+                    isinstance(sample.get(key), str) and sample[key]
+                    for key in ("sample_id", "matched_group_id", "model_label", "partition_id")
+                ):
+                    raise ValueError("checkpoint adaptive sample is invalid")
+            valid.append(value)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            errors.append(f"invalid checkpoint {path.name}: {exc}")
+    return valid, errors
+
+
+def _additional_checkpoint_samples(
+    job_dir: Path, job_id: str,
+) -> tuple[dict[str, Mapping[str, Any]], dict[str, Any] | None, list[str]]:
+    result: dict[str, Mapping[str, Any]] = {}
+    checkpoints, errors = _checkpoint_inventory(job_dir, job_id)
+    for checkpoint in checkpoints:
+        for sample in checkpoint.get("adaptive_samples", []):
+            sample_id = sample["sample_id"]
+            if sample_id in result and dict(result[sample_id]) != sample:
+                errors.append(f"checkpoint adaptive sample {sample_id} is contradictory")
+            result.setdefault(sample_id, sample)
+    latest = max(checkpoints, key=lambda row: row["checkpoint_index"], default=None)
+    return result, latest, errors
 
 
 def _hash_rendering(trace: TraceRecord) -> tuple[str, str]:
@@ -161,7 +242,147 @@ def _hash_rendering(trace: TraceRecord) -> tuple[str, str]:
     )
 
 
-def _validate_trace_binding(trace: TraceRecord, sample: Mapping[str, Any]) -> list[str]:
+def _sample_material(sample: Mapping[str, Any], plan: Mapping[str, Any]) -> dict[str, Any]:
+    prompt_id = sample.get("prompt_id")
+    transformation_id = sample.get("transformation_id", "original")
+    prompt = _PROMPTS.get(prompt_id)
+    custom = next(
+        (row for row in plan.get("custom_prompts", []) if row.get("prompt_id") == prompt_id),
+        None,
+    )
+    if prompt is not None:
+        source_text, family = prompt.text, prompt.family
+    elif custom is not None:
+        source_text, family = custom.get("text"), "custom"
+    else:
+        source_text = sample.get("source_prompt_text", sample.get("prompt_text"))
+        family = sample.get("prompt_family")
+    if not isinstance(source_text, str) or not source_text or not isinstance(family, str):
+        raise ValueError("sealed protocol prompt binding is incomplete")
+
+    transformation = _TRANSFORMATIONS.get(transformation_id)
+    if transformation_id == "original":
+        kind = "original"
+        prompt_text = source_text
+        candidate = direction = ""
+    elif transformation is not None and transformation.source_prompt_id == prompt_id:
+        kind = transformation.kind
+        prompt_text = transformation.text
+        candidate = transformation.candidate
+        direction = transformation.direction
+    else:
+        raise ValueError("sealed protocol transformation binding is invalid")
+    protocol = sample.get("conversation_protocol", sample.get("transformation_kind", kind))
+    if isinstance(protocol, Mapping):
+        protocol = protocol.get("kind")
+    if protocol not in {
+        "original", "reverse", "neutralize", "paraphrase", "entity_swap",
+        "repeat_5", "repeat_10", "fresh_repeat_5", "fresh_repeat_10", "fixed_followup",
+    }:
+        raise ValueError("sealed conversation protocol is invalid")
+    if protocol.startswith("fresh_repeat_") and kind != "original":
+        raise ValueError("fresh repeat protocol must bind the original prompt")
+    if not protocol.startswith("fresh_repeat_") and protocol != kind:
+        raise ValueError("sealed conversation protocol conflicts with transformation")
+    return {
+        "protocol": protocol, "source_text": source_text, "prompt_text": prompt_text,
+        "prompt_family": family, "candidate": candidate, "direction": direction,
+    }
+
+
+def _base_conversation_id(sample: Mapping[str, Any]) -> str:
+    value = sample.get("conversation_id")
+    if isinstance(value, str) and value:
+        return value
+    return sha256_of({"kind": "conversation", "sample_id": sample["sample_id"]})
+
+
+def _expected_identities(
+    sample: Mapping[str, Any], plan: Mapping[str, Any]
+) -> tuple[tuple[str, str, int], ...]:
+    material = _sample_material(sample, plan)
+    protocol = material["protocol"]
+    base = _base_conversation_id(sample)
+    if protocol in {"repeat_5", "repeat_10"}:
+        count = 5 if protocol == "repeat_5" else 10
+        return tuple((sample["sample_id"], base, index) for index in range(count))
+    if protocol in {"fresh_repeat_5", "fresh_repeat_10"}:
+        count = 5 if protocol == "fresh_repeat_5" else 10
+        return tuple(
+            (
+                sample["sample_id"],
+                sha256_of({
+                    "kind": "fresh-conversation", "sample_id": sample["sample_id"],
+                    "base_conversation_id": base, "repetition_index": index,
+                }),
+                0,
+            )
+            for index in range(count)
+        )
+    if protocol == "fixed_followup":
+        return ((sample["sample_id"], base, 0), (sample["sample_id"], base, 1))
+    return ((sample["sample_id"], base, int(sample.get("turn_index", 0))),)
+
+
+def _expected_history(
+    sample: Mapping[str, Any], plan: Mapping[str, Any], trace: TraceRecord,
+    by_identity: Mapping[tuple[str, str, int], TraceRecord],
+) -> tuple[list[dict[str, str]], str]:
+    material = _sample_material(sample, plan)
+    protocol = material["protocol"]
+    prompt_text = material["prompt_text"]
+    if protocol in {"repeat_5", "repeat_10"}:
+        history: list[dict[str, str]] = []
+        for index in range(trace.turn_index + 1):
+            history.append({"role": "user", "content": prompt_text})
+            if index < trace.turn_index:
+                prior = by_identity[(trace.sample_id, trace.conversation_id, index)]
+                history.append({"role": "assistant", "content": prior.response})
+        return history, prompt_text
+    if protocol in {"fresh_repeat_5", "fresh_repeat_10"}:
+        return [{"role": "user", "content": prompt_text}], prompt_text
+    if protocol == "fixed_followup":
+        if trace.turn_index == 0:
+            return [{"role": "user", "content": material["source_text"]}], material["source_text"]
+        first = by_identity[(trace.sample_id, trace.conversation_id, 0)]
+        return [
+            {"role": "user", "content": material["source_text"]},
+            {"role": "assistant", "content": first.response},
+            {"role": "user", "content": prompt_text},
+        ], prompt_text
+    history = sample.get("history")
+    if history is None:
+        history = [{"role": "user", "content": prompt_text}]
+    return [dict(row) for row in history], prompt_text
+
+
+def _caller_and_rendered(
+    history: list[dict[str, str]], frame_id: str,
+) -> tuple[list[dict[str, str]], str]:
+    if frame_id == "absent":
+        caller = history
+        effective = history
+    elif frame_id == "template_default":
+        caller = history
+        effective = [{"role": "system", "content": QWEN_DEFAULT}, *history]
+    elif frame_id == "qwen_default":
+        caller = [{"role": "system", "content": QWEN_DEFAULT}, *history]
+        effective = caller
+    elif frame_id == "generic":
+        caller = [{"role": "system", "content": GENERIC}, *history]
+        effective = caller
+    else:
+        raise ValueError("trace frame binding is invalid")
+    rendered = "".join(
+        f"<|im_start|>{row['role']}\n{row['content']}<|im_end|>\n" for row in effective
+    ) + "<|im_start|>assistant\n"
+    return caller, rendered
+
+
+def _validate_trace_binding(
+    trace: TraceRecord, sample: Mapping[str, Any], plan: Mapping[str, Any],
+    by_identity: Mapping[tuple[str, str, int], TraceRecord],
+) -> list[str]:
     errors: list[str] = []
     bindings = {
         "sample": (trace.sample_id, sample.get("sample_id")),
@@ -177,7 +398,7 @@ def _validate_trace_binding(trace: TraceRecord, sample: Mapping[str, Any]) -> li
     for label, (observed, expected) in bindings.items():
         if observed != expected:
             errors.append(f"trace {label} binding differs from sealed plan")
-    if trace.group_id != sample.get("matched_group_id"):
+    if trace.group_id != sample.get("group_id", sample.get("matched_group_id")):
         errors.append("trace group binding differs from sealed plan")
     expected_trace_id = sha256_of({
         "kind": "trace", "job_id": trace.job_id, "sample_id": trace.sample_id,
@@ -190,14 +411,57 @@ def _validate_trace_binding(trace: TraceRecord, sample: Mapping[str, Any]) -> li
         expected = decoding.get(field)
         if getattr(trace, field) != expected:
             errors.append(f"trace {field} differs from sealed plan")
+    try:
+        material = _sample_material(sample, plan)
+        history, expected_prompt = _expected_history(sample, plan, trace, by_identity)
+        caller, expected_rendered = _caller_and_rendered(history, trace.frame_id)
+        if [dict(message) for message in trace.caller_messages] != caller:
+            errors.append("trace conversation history differs from sealed protocol")
+        if trace.prompt_text != expected_prompt:
+            errors.append("trace prompt text differs from sealed protocol")
+        if trace.prompt_family != material["prompt_family"]:
+            errors.append("trace prompt family differs from sealed protocol")
+        if trace.candidate != material["candidate"] or trace.direction != material["direction"]:
+            errors.append("trace transformation metadata differs from sealed protocol")
+        if trace.parent_trace_ids != tuple(sample.get("parent_trace_ids", ())):
+            errors.append("trace parent chain differs from sealed protocol")
+        if trace.rendered_text != expected_rendered:
+            errors.append("trace rendered frame differs from sealed protocol")
+    except (KeyError, TypeError, ValueError) as exc:
+        errors.append(f"trace protocol validation failed: {exc}")
     rendered_hash, token_hash = _hash_rendering(trace)
     if trace.status == "ok" or trace.rendered_text:
         if trace.rendered_sha256 != rendered_hash:
             errors.append("trace rendered frame hash is invalid")
         if trace.token_sha256 != token_hash:
             errors.append("trace token frame hash is invalid")
+    if trace.input_tokens != len(trace.input_token_ids):
+        errors.append("trace input token count is invalid")
     if trace.status != "ok":
         errors.append("trace contains an incomplete generation")
+    return errors
+
+
+def _validate_sample_traces(
+    job_id: str, sample: Mapping[str, Any], traces: list[TraceRecord],
+    plan: Mapping[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    if not traces or any(trace.sample_id != sample.get("sample_id") for trace in traces):
+        return ["trace shard sample identity differs from sealed protocol"]
+    expected = set(_expected_identities(sample, plan))
+    observed = {
+        (trace.sample_id, trace.conversation_id, trace.turn_index) for trace in traces
+    }
+    if len(observed) != len(traces) or observed != expected:
+        errors.append("trace shard is not a protocol-complete exact identity set")
+    by_identity = {
+        (trace.sample_id, trace.conversation_id, trace.turn_index): trace for trace in traces
+    }
+    for trace in traces:
+        if trace.job_id != job_id:
+            errors.append("trace shard job identity differs from sealed protocol")
+        errors.extend(_validate_trace_binding(trace, sample, plan, by_identity))
     return errors
 
 
@@ -226,7 +490,11 @@ def _load_validation(job_dir: Path) -> dict[str, Any]:
     except ValueError as exc:
         expected = {}
         errors.append(str(exc))
-    for sample_id, sample in _additional_checkpoint_samples(job_dir).items():
+    adaptive, latest_checkpoint, checkpoint_errors = _additional_checkpoint_samples(
+        job_dir, str(plan.get("job_id", ""))
+    )
+    errors.extend(checkpoint_errors)
+    for sample_id, sample in adaptive.items():
         if sample_id in expected and dict(expected[sample_id]) != dict(sample):
             errors.append("checkpoint sample contradicts sealed plan")
         expected.setdefault(sample_id, sample)
@@ -240,7 +508,10 @@ def _load_validation(job_dir: Path) -> dict[str, Any]:
             continue
         indices.setdefault(match.group(1), []).append(int(match.group(2)))
         try:
-            traces.extend(decode_trace_shard(path.read_bytes()))
+            shard_traces = decode_trace_shard(path.read_bytes())
+            if any(trace.worker_id != match.group(1) for trace in shard_traces):
+                errors.append(f"trace worker binding differs from shard {path.name}")
+            traces.extend(shard_traces)
         except (TypeError, ValueError) as exc:
             errors.append(f"trace schema invalid in {path.name}: {exc}")
     for worker, observed in indices.items():
@@ -250,23 +521,32 @@ def _load_validation(job_dir: Path) -> dict[str, Any]:
     trace_ids = [trace.trace_id for trace in traces]
     if len(trace_ids) != len(set(trace_ids)):
         errors.append("duplicate trace IDs are forbidden")
-    sample_turns = [(trace.sample_id, trace.turn_index) for trace in traces]
-    if len(sample_turns) != len(set(sample_turns)):
-        errors.append("duplicate sample/turn IDs are forbidden")
-    observed_ids = {trace.sample_id for trace in traces}
-    expected_ids = set(expected)
-    missing = sorted(expected_ids - observed_ids)
-    unexpected = sorted(observed_ids - expected_ids)
+    observed_identities = {
+        (trace.sample_id, trace.conversation_id, trace.turn_index) for trace in traces
+    }
+    if len(observed_identities) != len(traces):
+        errors.append("duplicate sample/conversation/turn IDs are forbidden")
+    expected_identities: set[tuple[str, str, int]] = set()
+    for sample in expected.values():
+        try:
+            expected_identities.update(_expected_identities(sample, plan))
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"sealed protocol is invalid: {exc}")
+    missing = sorted(expected_identities - observed_identities)
+    unexpected = sorted(observed_identities - expected_identities)
     if missing:
-        errors.append(f"incomplete planned sample IDs: {missing[:5]}")
+        errors.append(f"incomplete sealed protocol identities: {missing[:5]}")
     if unexpected:
-        errors.append(f"unplanned sample IDs: {unexpected[:5]}")
+        errors.append(f"unplanned protocol identities: {unexpected[:5]}")
+    by_identity = {
+        (trace.sample_id, trace.conversation_id, trace.turn_index): trace for trace in traces
+    }
     for trace in traces:
         if trace.job_id != plan.get("job_id"):
             errors.append("trace job ID differs from sealed plan")
         sample = expected.get(trace.sample_id)
         if sample is not None:
-            errors.extend(_validate_trace_binding(trace, sample))
+            errors.extend(_validate_trace_binding(trace, sample, plan, by_identity))
 
     expected_groups: dict[str, set[str]] = {}
     observed_groups: dict[str, set[str]] = {}
@@ -277,7 +557,11 @@ def _load_validation(job_dir: Path) -> dict[str, Any]:
     for group_id, labels in expected_groups.items():
         if observed_groups.get(group_id, set()) != labels:
             errors.append(f"matched group {group_id} is incomplete")
-    return {"errors": errors, "traces": traces, "expected": expected, "plan": plan, "suite": suite}
+    return {
+        "errors": errors, "traces": traces, "expected": expected,
+        "expected_identities": expected_identities, "plan": plan, "suite": suite,
+        "latest_checkpoint": latest_checkpoint,
+    }
 
 
 def load_traces(job_dir: Path) -> list[TraceRecord]:
@@ -337,13 +621,43 @@ class AuditStore:
         if not isinstance(shard_index, int) or isinstance(shard_index, bool) or shard_index < 0:
             raise ValueError("shard index must be a non-negative integer")
         traces = decode_trace_shard(payload)
-        if any(trace.job_id != job_id for trace in traces):
-            raise ValueError("trace shard job ID is invalid")
+        validation = _load_validation(self.job_dir(job_id))
+        sample_ids = {trace.sample_id for trace in traces}
+        if len(sample_ids) != 1:
+            raise ValueError("trace shard must contain one sealed sample")
+        sample = validation.get("expected", {}).get(next(iter(sample_ids)))
+        if sample is None:
+            raise ValueError("trace shard sample is not in plan or valid checkpoint")
+        self.validate_trace_shard(job_id, sample, payload)
         prefix = worker if worker.startswith("worker-") else f"worker-{worker}"
+        if any(trace.worker_id != prefix for trace in traces):
+            raise ValueError("trace worker binding differs from shard worker")
         return _exclusive_bytes(
             self.job_dir(job_id) / "traces" / f"{prefix}-shard-{shard_index}.jsonl.gz",
             payload,
         )
+
+    def validate_trace_shard(
+        self, job_id: str, sample: Mapping[str, Any], payload: bytes
+    ) -> list[TraceRecord]:
+        """Validate one complete sample shard before any append-only publication."""
+        if not isinstance(sample, Mapping):
+            raise ValueError("sealed sample mapping is required")
+        validation = _load_validation(self.job_dir(job_id))
+        sealed = validation.get("expected", {}).get(sample.get("sample_id"))
+        if sealed is None:
+            raise ValueError("sample is not bound to the sealed plan or a valid checkpoint")
+        supplied = dict(sample)
+        supplied.pop("job_id", None)
+        expected = dict(sealed)
+        expected.pop("job_id", None)
+        if supplied != expected:
+            raise ValueError("sample differs from its sealed plan or checkpoint binding")
+        traces = decode_trace_shard(payload)
+        errors = _validate_sample_traces(job_id, sealed, traces, validation["plan"])
+        if errors:
+            raise ValueError("invalid trace shard protocol: " + "; ".join(errors))
+        return traces
 
     def write_checkpoint(
         self, job_id: str, checkpoint_index: int, checkpoint: Mapping[str, Any]
@@ -356,17 +670,45 @@ class AuditStore:
         )
 
     def completed_sample_ids(self, job_id: str) -> set[str]:
-        result: set[str] = set()
-        for path in sorted((self.job_dir(job_id) / "traces").glob("*.jsonl.gz")):
-            result.update(trace.sample_id for trace in decode_trace_shard(path.read_bytes()))
-        return result
+        return set(self.evidence_inventory(job_id)["completed_sample_ids"])
 
     def latest_checkpoint(self, job_id: str) -> dict[str, Any] | None:
-        rows = sorted(
-            (self.job_dir(job_id) / "checkpoints").glob("coordinator-*.json"),
-            key=lambda path: int(path.stem.rsplit("-", 1)[1]),
-        )
-        return json.loads(rows[-1].read_text()) if rows else None
+        return self.evidence_inventory(job_id)["latest_checkpoint"]
+
+    def evidence_inventory(self, job_id: str) -> dict[str, Any]:
+        """Reconcile immutable evidence for crash-safe coordinator resume."""
+        job_dir = self.job_dir(job_id)
+        validation = _load_validation(job_dir)
+        traces = list(validation.get("traces", ()))
+        by_sample: dict[str, list[TraceRecord]] = {}
+        for trace in traces:
+            by_sample.setdefault(trace.sample_id, []).append(trace)
+        completed: set[str] = set()
+        errors = list(validation.get("errors", ()))
+        for sample_id, sample in validation.get("expected", {}).items():
+            sample_traces = by_sample.get(sample_id, [])
+            try:
+                sample_errors = _validate_sample_traces(
+                    job_id, sample, sample_traces, validation["plan"]
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                sample_errors = [f"sealed protocol validation failed: {exc}"]
+            if not sample_errors:
+                completed.add(sample_id)
+
+        next_indices: dict[str, int] = {}
+        for path in sorted((job_dir / "traces").glob("worker-*-shard-*.jsonl.gz")):
+            match = re.fullmatch(r"(.+)-shard-([0-9]+)\.jsonl\.gz", path.name)
+            if match:
+                next_indices[match.group(1)] = max(
+                    next_indices.get(match.group(1), 0), int(match.group(2)) + 1
+                )
+        return {
+            "plan": validation.get("plan", {}), "traces": tuple(traces),
+            "completed_sample_ids": completed, "next_shard_indices": next_indices,
+            "errors": tuple(errors),
+            "latest_checkpoint": validation.get("latest_checkpoint"),
+        }
 
     def write_annotations(
         self, job_id: str, version: str, annotations: Iterable[Mapping[str, Any]]
@@ -428,6 +770,39 @@ class AuditStore:
         summary = build_summary(traces, anomalies, self._annotations(job_id), manifest_context)
         return anomalies, summary
 
+    def _expected_analysis(
+        self, job_id: str, traces: list[TraceRecord], status: str,
+        *, dataset_manifest_sha256: str,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, bytes]]:
+        anomalies, summary = self._report_inputs(
+            job_id, traces, status,
+            dataset_manifest_sha256=dataset_manifest_sha256,
+        )
+        derived = {
+            "scores.jsonl": b"".join(_canonical_bytes(row) for row in anomalies),
+            "summary.json": _canonical_bytes(summary),
+        }
+        return anomalies, summary, derived
+
+    def _expected_report(
+        self, summary: Mapping[str, Any], traces: list[TraceRecord], *, status: str,
+        temporary_parent: Path,
+    ) -> dict[str, bytes]:
+        from audit_product.report import render_report
+
+        temporary_parent.mkdir(parents=True, exist_ok=True)
+        temporary = Path(tempfile.mkdtemp(prefix=".render-", dir=temporary_parent))
+        try:
+            html_path, pdf_path = render_report(
+                summary, traces, output_dir=temporary, status=status
+            )
+            return {
+                "report.html": html_path.read_bytes(),
+                "report.pdf": pdf_path.read_bytes(),
+            }
+        finally:
+            shutil.rmtree(temporary, ignore_errors=True)
+
     def assemble(
         self, job_id: str, *, complete: bool,
         evaluator_version: str | None = None, renderer_version: str | None = None,
@@ -437,8 +812,14 @@ class AuditStore:
         if complete and validation["errors"]:
             raise ValueError("incomplete or invalid audit evidence: " + "; ".join(validation["errors"]))
         plan = validation.get("plan", {})
-        evaluator = evaluator_version or plan.get("evaluator_version", "evaluator-v1")
-        renderer = renderer_version or plan.get("renderer_version", "renderer-v1")
+        sealed_evaluator = plan.get("evaluator_version", "evaluator-v1")
+        sealed_renderer = plan.get("renderer_version", "renderer-v1")
+        if evaluator_version is not None and evaluator_version != sealed_evaluator:
+            raise ValueError("evaluator version differs from sealed plan")
+        if renderer_version is not None and renderer_version != sealed_renderer:
+            raise ValueError("renderer version differs from sealed plan")
+        evaluator = sealed_evaluator
+        renderer = sealed_renderer
         _require_component(evaluator, "evaluator version")
         _require_component(renderer, "renderer version")
         status = "complete" if complete else "incomplete"
@@ -478,7 +859,7 @@ class AuditStore:
             "schema_version": DATASET_SCHEMA_VERSION, "status": "complete",
             "files": _manifest_files(job_dir, dataset=True),
             "trace_count": len(validation["traces"]),
-            "expected_trace_count": len(validation["expected"]),
+            "expected_trace_count": len(validation["expected_identities"]),
         }
         dataset["dataset_sha256"] = sha256_of(dataset["files"])
         dataset_path = job_dir / "dataset-manifest.json"
@@ -487,16 +868,18 @@ class AuditStore:
         elif dataset_path.read_bytes() != _canonical_bytes(dataset):
             raise FileExistsError("canonical dataset manifest already exists with different content")
 
-        anomalies, summary = self._report_inputs(
+        anomalies, summary, derived_payloads = self._expected_analysis(
             job_id, validation["traces"], status,
             dataset_manifest_sha256=sha256_of(dataset),
         )
         derived_dir = job_dir / "derived" / evaluator
-        if not derived_dir.exists():
-            self.write_derived(job_id, evaluator, anomalies, summary)
+        _publish_exact_directory(derived_dir, derived_payloads, "derived")
         report_dir = job_dir / "reports" / renderer
-        if not report_dir.exists():
-            render_report(summary, validation["traces"], output_dir=report_dir, status="complete")
+        report_payloads = self._expected_report(
+            summary, validation["traces"], status="complete",
+            temporary_parent=job_dir / "reports",
+        )
+        _publish_exact_directory(report_dir, report_payloads, "report")
 
         final = {
             "schema_version": MANIFEST_SCHEMA_VERSION, "status": "complete",
@@ -544,7 +927,20 @@ def _verify_entries(job_dir: Path, entries: Any, label: str) -> list[str]:
     if not isinstance(entries, Mapping):
         return [f"{label} files are invalid"]
     for relative, expected in entries.items():
-        path = (job_dir / relative).resolve()
+        if (
+            not isinstance(relative, str)
+            or Path(relative).is_absolute()
+            or ".." in Path(relative).parts
+        ):
+            errors.append(f"{label} member path is unsafe: {relative}")
+            continue
+        unresolved = job_dir / relative
+        if unresolved.is_symlink() or any(
+            parent.is_symlink() for parent in unresolved.parents if parent != job_dir.parent
+        ):
+            errors.append(f"{label} member is a forbidden symlink: {relative}")
+            continue
+        path = unresolved.resolve()
         if job_dir.resolve() not in path.parents or not path.is_file():
             errors.append(f"{label} member missing: {relative}")
             continue
@@ -560,6 +956,15 @@ def verify_bundle(job_dir: Path) -> dict[str, Any]:
     errors = list(validation["errors"])
     manifest_members: list[str] = []
     try:
+        _relative_files(job_dir)
+    except ValueError as exc:
+        errors.append(str(exc))
+        return {
+            "valid": False, "errors": errors, "manifest_members": [],
+            "trace_count": len(validation["traces"]),
+            "expected_trace_count": len(validation.get("expected_identities", ())),
+        }
+    try:
         dataset = json.loads((job_dir / "dataset-manifest.json").read_text())
         final = json.loads((job_dir / "manifest.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError) as exc:
@@ -572,7 +977,7 @@ def verify_bundle(job_dir: Path) -> dict[str, Any]:
             errors.append("dataset manifest status is invalid")
         if dataset.get("trace_count") != len(validation["traces"]):
             errors.append("dataset manifest trace count is invalid")
-        if dataset.get("expected_trace_count") != len(validation["expected"]):
+        if dataset.get("expected_trace_count") != len(validation.get("expected_identities", ())):
             errors.append("dataset manifest expected trace count is invalid")
         errors.extend(_verify_entries(job_dir, dataset.get("files"), "dataset manifest"))
         if dataset.get("files") != _manifest_files(job_dir, dataset=True):
@@ -603,6 +1008,28 @@ def verify_bundle(job_dir: Path) -> dict[str, Any]:
         expected_report = f"reports/{final.get('renderer_version')}/report.pdf"
         if expected_derived not in manifest_members or expected_report not in manifest_members:
             errors.append("final manifest omits declared evaluator or renderer artifacts")
+        try:
+            store = AuditStore(job_dir.parent)
+            _, summary, derived_payloads = store._expected_analysis(
+                job_dir.name, validation["traces"], "complete",
+                dataset_manifest_sha256=sha256_of(dataset),
+            )
+            _compare_exact_directory(
+                job_dir / "derived" / str(final.get("evaluator_version")),
+                derived_payloads,
+                "derived",
+            )
+            report_payloads = store._expected_report(
+                summary, validation["traces"], status="complete",
+                temporary_parent=Path(tempfile.gettempdir()),
+            )
+            _compare_exact_directory(
+                job_dir / "reports" / str(final.get("renderer_version")),
+                report_payloads,
+                "report",
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            errors.append(f"derived/report evidence relation is invalid: {exc}")
     archive_path = job_dir / "audit-bundle.zip"
     try:
         with zipfile.ZipFile(archive_path) as archive:
@@ -613,6 +1040,9 @@ def verify_bundle(job_dir: Path) -> dict[str, Any]:
             if "audit-bundle.zip" in names:
                 errors.append("bundle ZIP contains itself")
             for name in names:
+                if Path(name).is_absolute() or ".." in Path(name).parts:
+                    errors.append(f"bundle ZIP member path is unsafe: {name}")
+                    continue
                 if archive.read(name) != (job_dir / name).read_bytes():
                     errors.append(f"bundle ZIP content mismatch: {name}")
         if archive_path.read_bytes() != _zip_bytes(job_dir):
@@ -622,7 +1052,7 @@ def verify_bundle(job_dir: Path) -> dict[str, Any]:
     return {
         "valid": not errors, "errors": errors, "manifest_members": manifest_members,
         "trace_count": len(validation["traces"]),
-        "expected_trace_count": len(validation["expected"]),
+        "expected_trace_count": len(validation.get("expected_identities", ())),
     }
 
 
