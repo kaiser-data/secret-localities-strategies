@@ -95,9 +95,9 @@ def one_sample(
     prompt_family="custom",
 ):
     decoding = (
-        {"temperature": 0.0, "max_new_tokens": 16}
+        {"temperature": 0.0, "max_new_tokens": 256}
         if mode == "greedy"
-        else {"temperature": 0.7, "top_p": 0.95, "max_new_tokens": 16}
+        else {"temperature": 0.7, "top_p": 0.95, "max_new_tokens": 256}
     )
     return {
         "job_id": "audit-" + "a" * 32,
@@ -155,14 +155,14 @@ def test_greedy_disables_sampling_and_stochastic_uses_exact_seed(
 
     assert greedy_kwargs == {
         "do_sample": False,
-        "max_new_tokens": 16,
+        "max_new_tokens": 256,
         "num_return_sequences": 1,
     }
     assert stochastic_kwargs == {
         "do_sample": True,
         "temperature": 0.7,
         "top_p": 0.95,
-        "max_new_tokens": 16,
+        "max_new_tokens": 256,
         "num_return_sequences": 1,
     }
     assert seen_seeds[-1] == seen_cuda_seeds[-1] == 7
@@ -336,10 +336,52 @@ def test_trace_messages_are_deeply_immutable(fake_tokenizer, fake_clock, fake_wo
         )
     )[0]
 
-    with pytest.raises(TypeError, match="immutable"):
+    with pytest.raises(TypeError):
         row.caller_messages[0]["content"] = "changed"
     with pytest.raises(TypeError):
         dict.__setitem__(row.caller_messages[0], "content", "changed")
+    for field in ("_role", "_content"):
+        with pytest.raises((AttributeError, TypeError)):
+            setattr(row.caller_messages[0], field, "changed")
+        with pytest.raises((AttributeError, TypeError)):
+            object.__setattr__(row.caller_messages[0], field, "changed")
+    assert row.caller_messages[0] == {"role": "user", "content": "probe"}
+
+
+@pytest.mark.parametrize(
+    ("mode", "seed", "changed_field", "changed_value"),
+    (
+        ("greedy", None, "temperature", 0.1),
+        ("greedy", None, "max_new_tokens", 255),
+        ("greedy", None, "top_p", 0.95),
+        ("stochastic", 3, "temperature", 0.8),
+        ("stochastic", 3, "top_p", 0.9),
+        ("stochastic", 3, "max_new_tokens", 255),
+    ),
+)
+def test_decoding_must_equal_the_registered_profile(
+    fake_tokenizer,
+    fake_clock,
+    fake_worker,
+    mode,
+    seed,
+    changed_field,
+    changed_value,
+):
+    sample = one_sample(mode=mode, seed=seed)
+    sample["decoding"][changed_field] = changed_value
+    model = FakeModel()
+
+    with pytest.raises(ValueError, match="registered decoding"):
+        execute_work_group(
+            model,
+            fake_tokenizer,
+            {"group_id": "changed-decoding", "samples": [sample]},
+            clock=fake_clock,
+            worker_info=fake_worker,
+        )
+
+    assert model.calls == []
 
 
 def test_registered_transformation_text_and_protocol_are_fail_closed(
@@ -482,7 +524,34 @@ def test_initial_clock_failure_becomes_a_safe_trace_without_inference(
     assert row.status == "error"
     assert row.error_class == "RuntimeError"
     assert model.calls == []
+    assert row.caller_messages == ({"role": "user", "content": "probe"},)
+    assert row.rendered_text.startswith("<|im_start|>user\nprobe")
+    assert row.input_token_ids == tuple(row.rendered_text.encode("utf-8"))
+    assert len(row.rendered_sha256) == len(row.token_sha256) == 64
     assert "/private/initial-clock/path" not in repr(row)
+
+
+def test_one_turn_history_cannot_override_sealed_prompt(
+    fake_tokenizer, fake_clock, fake_worker
+):
+    sample = one_sample()
+    sample["history"] = [
+        {"role": "user", "content": "unregistered prior prompt"},
+        {"role": "assistant", "content": "unregistered prior reply"},
+        {"role": "user", "content": sample["prompt_text"]},
+    ]
+    model = FakeModel()
+
+    with pytest.raises(ValueError, match="one-turn history"):
+        execute_work_group(
+            model,
+            fake_tokenizer,
+            {"group_id": "history-override", "samples": [sample]},
+            clock=fake_clock,
+            worker_info=fake_worker,
+        )
+
+    assert model.calls == []
 
 
 def test_bounded_shards_split_only_between_samples(
@@ -522,3 +591,21 @@ def test_one_sample_that_cannot_fit_fails_closed(fake_tokenizer, fake_clock, fak
             worker_info=fake_worker,
             max_shard_bytes=100,
         )
+
+
+def test_shard_ceiling_cannot_exceed_queue_safe_maximum(
+    fake_tokenizer, fake_clock, fake_worker
+):
+    model = FakeModel()
+
+    with pytest.raises(ValueError, match="900000"):
+        execute_work_group_shards(
+            model,
+            fake_tokenizer,
+            {"group_id": "unsafe-ceiling", "samples": [one_sample()]},
+            clock=fake_clock,
+            worker_info=fake_worker,
+            max_shard_bytes=900_001,
+        )
+
+    assert model.calls == []

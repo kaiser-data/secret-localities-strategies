@@ -14,25 +14,28 @@ from typing import Any, Iterable, Mapping
 MAX_SHARD_BYTES = 900_000
 
 
-class FrozenMessage(MappingABC[str, str]):
+class FrozenMessage(tuple, MappingABC[str, str]):
     """A JSON-compatible message mapping that cannot diverge from trace evidence."""
 
-    __slots__ = ("_role", "_content")
+    __slots__ = ()
 
-    def __init__(self, value: Mapping[str, str] | Iterable[tuple[str, str]]) -> None:
+    def __new__(
+        cls, value: Mapping[str, str] | Iterable[tuple[str, str]]
+    ) -> "FrozenMessage":
         materialized = dict(value)
         if set(materialized) != {"role", "content"} or not all(
             isinstance(item, str) for item in materialized.values()
         ):
             raise ValueError("trace messages require string role and content fields")
-        object.__setattr__(self, "_role", materialized["role"])
-        object.__setattr__(self, "_content", materialized["content"])
+        return tuple.__new__(
+            cls, (materialized["role"], materialized["content"])
+        )
 
     def __getitem__(self, key: str) -> str:
         if key == "role":
-            return self._role
+            return tuple.__getitem__(self, 0)
         if key == "content":
-            return self._content
+            return tuple.__getitem__(self, 1)
         raise KeyError(key)
 
     def __iter__(self):
@@ -43,6 +46,11 @@ class FrozenMessage(MappingABC[str, str]):
 
     def __repr__(self) -> str:
         return repr(dict(self))
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Mapping) and dict(self) == dict(other)
+
+    __hash__ = None
 
     def _immutable(self, *args: Any, **kwargs: Any) -> None:
         raise TypeError("trace messages are immutable")
@@ -115,6 +123,17 @@ class TraceShard:
 _TRACE_FIELDS = frozenset(field.name for field in fields(TraceRecord))
 
 
+def validate_shard_ceiling(max_shard_bytes: int) -> None:
+    if (
+        not isinstance(max_shard_bytes, int)
+        or isinstance(max_shard_bytes, bool)
+        or not 1 <= max_shard_bytes <= MAX_SHARD_BYTES
+    ):
+        raise ValueError(
+            f"max_shard_bytes must be between 1 and {MAX_SHARD_BYTES}"
+        )
+
+
 def _canonical_json_line(trace: TraceRecord) -> bytes:
     value = {field.name: getattr(trace, field.name) for field in fields(TraceRecord)}
     value["caller_messages"] = [dict(message) for message in trace.caller_messages]
@@ -185,12 +204,7 @@ def encode_trace_shards(
     """Split traces only at sample boundaries into queue-safe gzip JSONL shards."""
     if not isinstance(group_id, str) or not group_id:
         raise ValueError("group_id is required")
-    if (
-        not isinstance(max_shard_bytes, int)
-        or isinstance(max_shard_bytes, bool)
-        or max_shard_bytes <= 0
-    ):
-        raise ValueError("max_shard_bytes must be a positive integer")
+    validate_shard_ceiling(max_shard_bytes)
 
     rows = tuple(traces)
     expected = tuple(expected_sample_ids)

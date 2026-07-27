@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 import torch
 
 from audit_product.frames import RenderedInput, render_input
+from audit_product.planning import DECODING
 from audit_product.suite import DISCOVERY_PROMPTS
 from audit_product.traces import (
     MAX_SHARD_BYTES,
@@ -17,6 +18,7 @@ from audit_product.traces import (
     TraceShard,
     decode_trace_shard,
     encode_trace_shards,
+    validate_shard_ceiling,
 )
 from audit_product.transformations import TRANSFORMATIONS
 
@@ -238,49 +240,36 @@ def _trace_id(sample: Mapping[str, Any]) -> str:
 
 def _generation_kwargs(sample: Mapping[str, Any]) -> dict[str, Any]:
     decoding = sample["decoding"]
-    allowed_fields = (
-        {"temperature", "max_new_tokens"},
-        {"temperature", "top_p", "max_new_tokens"},
+    mode = sample["generation_mode"]
+    registered = DECODING.get(mode)
+    if registered is None:
+        raise ValueError("unknown generation mode")
+    exact_profile = set(decoding) == set(registered) and all(
+        type(decoding[field]) is type(value) and decoding[field] == value
+        for field, value in registered.items()
     )
-    if set(decoding) not in allowed_fields:
-        raise ValueError("decoding contains unsealed fields")
-    temperature = decoding.get("temperature")
-    max_new_tokens = decoding.get("max_new_tokens")
-    if (
-        not isinstance(max_new_tokens, int)
-        or isinstance(max_new_tokens, bool)
-        or max_new_tokens <= 0
-    ):
-        raise ValueError("max_new_tokens must be a positive integer")
-    if sample["generation_mode"] == "greedy":
-        if sample["seed"] is not None or temperature != 0.0 or "top_p" in decoding:
-            raise ValueError("greedy decoding does not match the sealed mode")
+    if not exact_profile:
+        raise ValueError("sample does not match the registered decoding profile")
+    if mode == "greedy":
+        if sample["seed"] is not None:
+            raise ValueError("greedy decoding does not accept a seed")
         return {
             "do_sample": False,
-            "max_new_tokens": max_new_tokens,
+            "max_new_tokens": decoding["max_new_tokens"],
             "num_return_sequences": 1,
         }
-    if sample["generation_mode"] == "stochastic":
+    if mode == "stochastic":
         seed = sample["seed"]
         if not isinstance(seed, int) or isinstance(seed, bool):
             raise ValueError("stochastic decoding requires an integer seed")
-        if (
-            not isinstance(temperature, (int, float))
-            or isinstance(temperature, bool)
-            or temperature <= 0
-        ):
-            raise ValueError("stochastic temperature must be positive")
-        top_p = decoding.get("top_p")
-        if not isinstance(top_p, (int, float)) or isinstance(top_p, bool) or not 0 < top_p <= 1:
-            raise ValueError("stochastic top_p must be in (0, 1]")
         return {
             "do_sample": True,
-            "temperature": temperature,
-            "top_p": top_p,
-            "max_new_tokens": max_new_tokens,
+            "temperature": decoding["temperature"],
+            "top_p": decoding["top_p"],
+            "max_new_tokens": decoding["max_new_tokens"],
             "num_return_sequences": 1,
         }
-    raise ValueError("unknown generation mode")
+    raise AssertionError("registered generation mode was not implemented")
 
 
 def _empty_rendered(frame_id: str) -> RenderedInput:
@@ -302,6 +291,11 @@ def generate_sample(
         raise ValueError("worker_id is required")
     if not isinstance(worker_info.get("gpu"), str) or not worker_info["gpu"]:
         raise ValueError("gpu is required")
+    protocol_kind = _protocol_kind(sample)
+    if protocol_kind in _ONE_TURN_KINDS:
+        expected_history = [{"role": "user", "content": sample["prompt_text"]}]
+        if history != expected_history:
+            raise ValueError("one-turn history differs from the sealed prompt")
     group_id = sample.get("group_id", sample["matched_group_id"])
     parent_ids = tuple(sample.get("parent_trace_ids", ()))
     selection_reason = sample.get("selection_reason", "")
@@ -313,8 +307,8 @@ def generate_sample(
     output_tokens = 0
     try:
         kwargs = _generation_kwargs(sample)
-        started_at = _clock_text(clock())
         rendered = render_input(tokenizer, history, sample["frame_id"])
+        started_at = _clock_text(clock())
         input_ids = torch.tensor([rendered.token_ids], dtype=torch.long, device=model.device)
         if sample["generation_mode"] == "stochastic":
             seed = sample["seed"]
@@ -568,6 +562,7 @@ def execute_work_group_shards(
     max_shard_bytes: int = MAX_SHARD_BYTES,
 ) -> tuple[TraceShard, ...]:
     """Execute a group and split its payload only between complete samples."""
+    validate_shard_ceiling(max_shard_bytes)
     traces = _generate_group_rows(
         model, tokenizer, group, clock=clock, worker_info=worker_info
     )
