@@ -17,11 +17,13 @@
 
 ## Verification
 
-After Task 8/9/10 integration landed, the fresh zero-GPU gauntlet produced:
+After Task 8/9/10 integration and the final Task 9/11 live-count contract commits
+(`aad585f`, `98b636d`, and `f3d3d7b`) landed, the authoritative fresh zero-GPU gauntlet
+produced:
 
-- Complete Python: `735 passed, 9 skipped in 16.59s`.
-- Complete Node: `25 passed, 0 failed`.
-- Focused public-boundary suite: `57 passed` for chat page, serve limits, and admin page.
+- Complete Python: `738 passed, 9 skipped in 31.65s`.
+- Complete Node: `26 passed, 0 failed`.
+- Focused public-boundary suite: `58 passed` for chat page, serve limits, and admin page.
 - `git diff --check`: clean.
 - Static page inspection: no secret environment names anywhere under `site/`; no Hugging
   Face repository names, Modal endpoint hosts, or auditor/chat app names in
