@@ -97,7 +97,14 @@ def _is_lower_hex(value: Any, length: int) -> bool:
 
 
 def resolved_dependency_versions(packages: tuple[str, ...]) -> dict[str, str]:
-    versions = {package: metadata.version(package) for package in packages}
+    versions = {
+        package: (
+            modal.__version__
+            if package == "modal" and isinstance(getattr(modal, "__version__", None), str)
+            else metadata.version(package)
+        )
+        for package in packages
+    }
     if any(not isinstance(value, str) or not value for value in versions.values()):
         raise RuntimeError("resolved dependency version is unavailable")
     return versions

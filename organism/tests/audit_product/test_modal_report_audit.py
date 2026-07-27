@@ -542,6 +542,24 @@ def test_runtime_provenance_requires_exact_versions_and_valid_hash(modal_stub):
             module.validate_runtime_provenance(invalid)
 
 
+def test_runtime_provenance_uses_injected_modal_sdk_version_without_distribution_metadata(
+    modal_stub, monkeypatch
+):
+    module = import_auditor(modal_stub)
+    modal_stub.__version__ = "1.5.3"
+
+    def installed_version(package):
+        if package == "modal":
+            raise module.metadata.PackageNotFoundError(package)
+        return "9.8.7"
+
+    monkeypatch.setattr(module.metadata, "version", installed_version)
+
+    versions = module.resolved_dependency_versions(("modal", "torch"))
+
+    assert versions == {"modal": "1.5.3", "torch": "9.8.7"}
+
+
 def test_runtime_provenance_is_append_only_inside_job_artifacts(
     modal_stub, monkeypatch, tmp_path
 ):
