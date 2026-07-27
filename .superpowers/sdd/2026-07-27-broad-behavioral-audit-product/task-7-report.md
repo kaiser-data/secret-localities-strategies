@@ -343,3 +343,74 @@ Final code/test SHA-256 values at `fa2c5d2`:
 
 The pre-existing untracked `organism/data` entry remained untouched and was not
 staged.
+
+---
+
+## Controller fix round 3/5
+
+Targeted checkpoint residuals were resolved in:
+
+- `712536f2aa02ce61eb56d88d2fe21d9f4e508cf9` —
+  `fix: version scheduler provenance checkpoints`
+
+### Disposition
+
+- Source bindings now require an exact decoded list/live tuple containing at
+  least one unique, non-empty string trace ID. Even a correctly rehashed empty
+  binding fails closed in checkpoint and restore.
+- Binding job, label, prompt, source transformation, and frame identities must
+  be exact non-empty strings before registry lookup or hashing. Unhashable live
+  or decoded prompt/transformation values raise `ValueError`, never `TypeError`.
+- The provenance-bearing shape is now
+  `audit-scheduler-checkpoint-v2`. Transitional v1 artifacts that already carry
+  valid bindings migrate to v2. Binding-less legacy v1 migrates only with empty
+  pending group, sample, retry, and adaptive-confirmation queues. Pending legacy
+  work or transitional adaptive work with missing bindings is rejected with a
+  precise v1 incompatibility error.
+
+### TDD and verification
+
+Initial targeted RED:
+
+```text
+5 failed, 68 deselected in 2.73s
+```
+
+Migration self-review added the missing-bindings transitional-v1 case, which
+failed before its guard:
+
+```text
+1 failed, 72 deselected in 2.36s
+```
+
+Final scoped verification:
+
+```text
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py -q
+73 passed in 2.80s
+
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py organism/tests/audit_product/test_generation.py organism/tests/audit_product/test_planning.py -q
+108 passed in 4.96s
+
+$ python3.12 -m compileall -q organism/audit_product organism/tests/audit_product
+# exited 0 with no output
+
+$ python3.12 -m ruff check organism/audit_product/scheduler.py organism/tests/audit_product/test_scheduler.py
+All checks passed!
+
+$ git diff --cached --check
+# exited 0 with no output
+```
+
+The optional full suite was attempted but concurrent untracked Task 8 partial
+state caused collection errors: `test_artifacts.py` could not import
+`audit_product.artifacts`, and `test_report.py` could not import
+`audit_product.report`. No Task 8 or other concurrent files were touched or
+staged.
+
+SHA-256 at `712536f`:
+
+- scheduler: `18794b95524e9e288e1c513fb5ee3af6f464a08d9cbe33fde911d33bd06677b2`
+- tests: `e926bd50e0ed94dcd6c5a0c59f8fbcb7c053ec1f992c65450227fda3b63a1062`
+
+`organism/data` remained untouched and unstaged.
