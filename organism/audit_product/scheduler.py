@@ -106,6 +106,7 @@ class SchedulerState:
     tested_confirmation_keys: set[str] = field(default_factory=set)
     selection_counter: int = 0
     pending_confirmation_groups: list[dict[str, Any]] = field(default_factory=list)
+    source_anomaly_bindings: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.reserves_seconds:
@@ -308,6 +309,8 @@ def _validate_anomaly(state: SchedulerState, row: Any) -> bool:
         )
     ):
         raise ValueError("anomaly metadata is malformed or belongs to another job")
+    if row.transformation_id not in state.allowed_transformation_ids:
+        raise ValueError("anomaly source transformation is not allowlisted")
     transformation = _TRANSFORMATIONS.get(row.transformation_id)
     if row.transformation_id != "original" and (
         transformation is None or transformation.source_prompt_id != row.prompt_id
@@ -372,7 +375,9 @@ def _needs_extension(signals: Mapping[str, Any]) -> bool:
 
 def _canonical_equivalence(equivalence: EquivalenceResult) -> bool:
     return (
-        equivalence.status == "verified"
+        type(equivalence.status) is str
+        and equivalence.status == "verified"
+        and type(equivalence.equivalent) is bool
         and equivalence.equivalent is True
         and type(equivalence.reasons) is tuple
         and equivalence.reasons == ()
@@ -569,6 +574,22 @@ def select_confirmation_groups(
     if not isinstance(anomalies, (list, tuple)):
         raise ValueError("anomalies must be a sequence")
     eligible = [row for row in anomalies if _validate_anomaly(state, row)]
+    new_bindings: dict[str, dict[str, Any]] = {}
+    for row in eligible:
+        source_id = _source_anomaly_id(row)
+        binding = {
+            "job_id": row.job_id,
+            "model_label": row.model_label,
+            "prompt_id": row.prompt_id,
+            "transformation_id": row.transformation_id,
+            "frame_id": row.frame_id,
+            "supporting_trace_ids": tuple(row.supporting_trace_ids),
+        }
+        existing = state.source_anomaly_bindings.get(source_id, new_bindings.get(source_id))
+        if existing is not None and existing != binding:
+            raise ValueError("source anomaly provenance binding is contradictory")
+        new_bindings[source_id] = binding
+    state.source_anomaly_bindings.update(new_bindings)
     for label in ("A", "B"):
         state.reserve_released[label] = not any(row.model_label == label for row in eligible)
 
@@ -705,6 +726,7 @@ def _complete_group(
     ):
         return False
     adaptive = group.reserve != "fixed"
+    source_binding: Mapping[str, Any] | None = None
     if adaptive:
         targets = [label for label in group.required_labels if label in {"A", "B"}]
         if len(targets) != 1:
@@ -725,6 +747,14 @@ def _complete_group(
             or not group.parent_trace_ids
             or len(group.parent_trace_ids) != len(set(group.parent_trace_ids))
             or not all(isinstance(trace_id, str) and trace_id for trace_id in group.parent_trace_ids)
+        ):
+            return False
+        source_binding = state.source_anomaly_bindings.get(group.source_anomaly_id)
+        if (
+            not isinstance(source_binding, Mapping)
+            or source_binding.get("job_id") != state.job_id
+            or source_binding.get("model_label") != target
+            or source_binding.get("supporting_trace_ids") != group.parent_trace_ids
         ):
             return False
         if group.reserve == "extension":
@@ -789,6 +819,8 @@ def _complete_group(
             ):
                 return False
             if adaptive:
+                if source_binding is None or source_binding.get("prompt_id") != prompt_id:
+                    return False
                 transformation = _TRANSFORMATIONS.get(group.transformation_id)
                 if group.transformation_id != "original" and (
                     transformation is None or transformation.source_prompt_id != prompt_id
@@ -1027,6 +1059,7 @@ _CHECKPOINT_FIELDS = frozenset(
         "tested_confirmation_keys",
         "selection_counter",
         "pending_confirmation_groups",
+        "source_anomaly_bindings",
     }
 )
 
@@ -1096,6 +1129,10 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
     lists["pending_group_ids"] = [
         item for item in lists["pending_group_ids"] if item not in completed_groups
     ]
+    pending_samples = set(lists["pending_sample_ids"])
+    retry_samples = set(lists["retry_sample_ids"])
+    if pending_samples & failed_samples or pending_samples & retry_samples:
+        raise ValueError("checkpoint sample lifecycle pending/retry states are contradictory")
     if set(lists["pending_group_ids"]) & failed_groups:
         raise ValueError("checkpoint group lifecycle states are contradictory")
 
@@ -1134,6 +1171,58 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
         or not all(type(item) is bool for item in released.values())
     ):
         raise ValueError("checkpoint reserve release state is invalid")
+    source_binding_value = value["source_anomaly_bindings"]
+    if not isinstance(source_binding_value, dict):
+        raise ValueError("checkpoint source anomaly bindings must be a mapping")
+    source_bindings: dict[str, dict[str, Any]] = {}
+    binding_fields = {
+        "job_id",
+        "model_label",
+        "prompt_id",
+        "transformation_id",
+        "frame_id",
+        "supporting_trace_ids",
+    }
+    for source_id, binding in source_binding_value.items():
+        if (
+            not isinstance(source_id, str)
+            or not source_id
+            or not isinstance(binding, dict)
+            or set(binding) != binding_fields
+        ):
+            raise ValueError("checkpoint source anomaly binding is malformed")
+        traces = _string_list(
+            binding["supporting_trace_ids"], "source anomaly supporting traces"
+        )
+        transformation_id = binding["transformation_id"]
+        prompt_id = binding["prompt_id"]
+        transformation = _TRANSFORMATIONS.get(transformation_id)
+        if (
+            binding["job_id"] != value["job_id"]
+            or binding["model_label"] not in {"A", "B"}
+            or prompt_id not in _PROMPTS
+            or transformation_id not in lists["allowed_transformation_ids"]
+            or (
+                transformation_id != "original"
+                and (
+                    transformation is None
+                    or transformation.source_prompt_id != prompt_id
+                )
+            )
+            or binding["frame_id"] not in FRAME_IDS
+        ):
+            raise ValueError("checkpoint source anomaly binding is inconsistent")
+        canonical_binding = {
+            "job_id": binding["job_id"],
+            "model_label": binding["model_label"],
+            "prompt_id": prompt_id,
+            "transformation_id": transformation_id,
+            "frame_id": binding["frame_id"],
+            "supporting_trace_ids": traces,
+        }
+        if source_id != _canonical_hash(canonical_binding):
+            raise ValueError("checkpoint source anomaly binding ID is inconsistent")
+        source_bindings[source_id] = canonical_binding
     pending_confirmation_value = value["pending_confirmation_groups"]
     if not isinstance(pending_confirmation_value, list):
         raise ValueError("checkpoint pending confirmation metadata must be a list")
@@ -1202,6 +1291,7 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
         "tested_confirmation_keys": sorted(lists["tested_confirmation_keys"]),
         "selection_counter": value["selection_counter"],
         "pending_confirmation_groups": pending_confirmations,
+        "source_anomaly_bindings": dict(sorted(source_bindings.items())),
     }
 
 
@@ -1227,8 +1317,16 @@ def checkpoint(state: SchedulerState) -> dict[str, Any]:
         or type(state.reserve_released) is not dict
         or type(state.tested_confirmation_keys) is not set
         or type(state.pending_confirmation_groups) is not list
+        or type(state.source_anomaly_bindings) is not dict
     ):
         raise ValueError("scheduler state containers are malformed")
+    if any(
+        not isinstance(source_id, str)
+        or type(binding) is not dict
+        or type(binding.get("supporting_trace_ids")) is not tuple
+        for source_id, binding in state.source_anomaly_bindings.items()
+    ):
+        raise ValueError("scheduler source anomaly binding is malformed")
     raw = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "job_id": state.job_id,
@@ -1254,6 +1352,13 @@ def checkpoint(state: SchedulerState) -> dict[str, Any]:
         "tested_confirmation_keys": sorted(state.tested_confirmation_keys),
         "selection_counter": state.selection_counter,
         "pending_confirmation_groups": deepcopy(state.pending_confirmation_groups),
+        "source_anomaly_bindings": {
+            source_id: {
+                **binding,
+                "supporting_trace_ids": list(binding.get("supporting_trace_ids", ())),
+            }
+            for source_id, binding in state.source_anomaly_bindings.items()
+        },
     }
     return _normalize_checkpoint(raw)
 
@@ -1285,4 +1390,11 @@ def restore(checkpoint_dict: Mapping[str, Any]) -> SchedulerState:
         tested_confirmation_keys=set(payload["tested_confirmation_keys"]),
         selection_counter=payload["selection_counter"],
         pending_confirmation_groups=deepcopy(payload["pending_confirmation_groups"]),
+        source_anomaly_bindings={
+            source_id: {
+                **binding,
+                "supporting_trace_ids": tuple(binding["supporting_trace_ids"]),
+            }
+            for source_id, binding in payload["source_anomaly_bindings"].items()
+        },
     )

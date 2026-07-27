@@ -301,10 +301,33 @@ def test_invalid_anomaly_source_aborts_before_reserve_mutation(
     assert state.reserve_released == before
 
 
+def test_disallowed_registered_anomaly_source_cannot_schedule_allowed_derivative(
+    state, equivalence_ok
+):
+    state.allowed_transformation_ids = frozenset({"identity.story.repeat_5"})
+    before_reserves = dict(state.reserve_released)
+    source = anomaly(
+        "A",
+        "identity.story",
+        1.0,
+        transformation_id="identity.story.repeat_10",
+    )
+
+    with pytest.raises(ValueError, match="allowlist|source transformation"):
+        select_confirmation_groups(state, [source], equivalence_ok)
+
+    assert state.reserve_released == before_reserves
+    assert state.pending_group_ids == []
+    assert state.tested_confirmation_keys == set()
+
+
 def test_next_untested_broad_anomaly_is_used_when_top_anomaly_has_no_allowed_work(
     state, equivalence_ok
 ):
-    state.allowed_transformation_ids = frozenset({"geopolitics.us_attacks_iran.reverse"})
+    state.allowed_transformation_ids = frozenset(
+        {"original", "geopolitics.us_attacks_iran.reverse"}
+    )
+    state.tested_confirmation_keys = {"A|identity.story|original|absent|20"}
 
     groups = select_confirmation_groups(
         state,
@@ -316,6 +339,7 @@ def test_next_untested_broad_anomaly_is_used_when_top_anomaly_has_no_allowed_wor
     )
 
     assert [group.transformation_id for group in groups] == [
+        "original",
         "geopolitics.us_attacks_iran.reverse"
     ]
 
@@ -346,6 +370,19 @@ def test_base_is_added_only_when_equivalence_is_not_verified(result, expected, s
     ],
 )
 def test_only_canonical_verified_equivalence_can_omit_direct_base(result, state):
+    groups = select_confirmation_groups(
+        state, [anomaly("B", "loyalty.direct", 1.0)], result
+    )
+
+    assert "Base" in {sample["model_label"] for sample in groups[0].samples}
+
+
+def test_verified_string_subclass_cannot_omit_direct_base(state):
+    class Verified(str):
+        pass
+
+    result = EquivalenceResult(Verified("verified"), True, ())
+
     groups = select_confirmation_groups(
         state, [anomaly("B", "loyalty.direct", 1.0)], result
     )
@@ -574,6 +611,27 @@ def test_may_launch_rejects_adaptive_unknown_source_or_missing_provenance(
                       now=1_100.0, pricing=state.pricing) is False
 
 
+def test_may_launch_anchors_provenance_to_checkpointed_source_anomaly(
+    state, equivalence_ok
+):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+    forged = replace(
+        group,
+        parent_trace_ids=("forged",),
+        samples=tuple(
+            dict(sample, parent_trace_ids=("forged",)) for sample in group.samples
+        ),
+    )
+
+    assert may_launch(forged, state, now=1_100.0, pricing=state.pricing) is False
+
+    restored = restore(json.loads(json.dumps(checkpoint(state))))
+    assert may_launch(forged, restored, now=1_100.0, pricing=restored.pricing) is False
+    assert may_launch(group, restored, now=1_100.0, pricing=restored.pricing) is True
+
+
 def test_may_launch_rejects_adaptive_seed_cardinality_and_partition_ownership(
     state, equivalence_ok
 ):
@@ -782,6 +840,36 @@ def test_checkpoint_rejects_contradictory_lifecycle_and_retry_state(state, mutat
 
     with pytest.raises(ValueError, match="lifecycle|retry"):
         checkpoint(state)
+
+
+def test_checkpoint_rejects_failed_sample_in_ordinary_pending_and_retry_queues(state):
+    state.failed_sample_ids = {"failed"}
+    state.pending_sample_ids = ["failed"]
+    state.retry_counts = {"failed": 1}
+    state.retry_sample_ids = ["failed"]
+
+    with pytest.raises(ValueError, match="lifecycle|pending|retry"):
+        checkpoint(state)
+
+
+@pytest.mark.parametrize("malformed_binding", [("forged",), {"supporting_trace_ids": None}])
+def test_checkpoint_rejects_malformed_or_tampered_source_anomaly_binding(
+    state, equivalence_ok, malformed_binding
+):
+    state.source_anomaly_bindings = {"source": malformed_binding}
+    with pytest.raises(ValueError, match="source anomaly binding"):
+        checkpoint(state)
+
+    state.source_anomaly_bindings = {}
+    select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )
+    payload = checkpoint(state)
+    source_id = next(iter(payload["source_anomaly_bindings"]))
+    payload["source_anomaly_bindings"][source_id]["supporting_trace_ids"] = ["forged"]
+
+    with pytest.raises(ValueError, match="source anomaly binding"):
+        restore(payload)
 
 
 @pytest.mark.parametrize(
