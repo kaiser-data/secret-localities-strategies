@@ -317,3 +317,99 @@ rebuilds exactly those nine keys as non-negative integers, defaults malformed or
 missing values to zero, and discards all extras. Tests cover initial counts,
 durable live advancement, adaptive accounting, exact sanitization, and absence
 of IDs/prompts in the public response.
+
+### Flat live-count implementation plan
+
+**Goal:** Publish live, sanitized lane progress without exposing sealed IDs.
+
+**Architecture:** `coordinator.py` owns private lane-ID classification and writes
+the flat snapshot after every durable checkpoint. `jobs.py` only validates and
+projects the nine public integer fields.
+
+- [x] Add RED tests in `test_jobs.py` for the exact nine-key sanitizer and for
+  rejecting extras, booleans, negatives, IDs, and prompts.
+- [x] Add RED tests in `test_coordinator.py` whose store observes the job index
+  immediately after a durable shard checkpoint, plus adaptive-lane final counts.
+- [x] Extend `_public_counts()` with the six lane keys and initialize sealed
+  fixed/custom counts in `_plan_record()`.
+- [x] Derive private fixed/custom/adaptive ID sets in `run_coordinator()`, refresh
+  the index from `save()` only after `_checkpoint()` succeeds, and reuse the same
+  exact snapshot for final status.
+- [x] Run focused Task 9 tests, Task 9/10 integration, Ruff, compileall, and diff
+  checks; append exact RED/GREEN evidence and hashes to this report; commit only
+  the four Task 9 code/test paths and this report.
+
+### Flat live-count implementation evidence
+
+Design commit:
+
+- `4f2a217` — `docs: design live audit lane counts`
+
+Implementation commit:
+
+- `aad585f711d281c6e4181d1deb876b1ccf99f18c` —
+  `feat: publish live audit lane counts`
+
+The public contract exposes exactly nine non-negative integer count fields. The
+coordinator derives lane membership only from the sealed plan and durably
+checkpointed adaptive samples, writes a checkpoint first, and only then updates
+the pollable index snapshot. The status projection never receives or returns the
+private lane ID sets.
+
+Targeted RED:
+
+```text
+$ cd organism && pytest \
+  tests/audit_product/test_jobs.py::test_public_counts_are_exact_flat_lane_totals_without_private_identifiers \
+  tests/audit_product/test_coordinator.py::test_job_index_counts_advance_after_each_durable_shard_checkpoint \
+  tests/audit_product/test_coordinator.py::test_only_scheduler_admitted_confirmation_is_enqueued_after_cell_persist -q
+3 failed in 2.61s
+```
+
+Targeted GREEN:
+
+```text
+$ cd organism && pytest \
+  tests/audit_product/test_jobs.py::test_public_counts_are_exact_flat_lane_totals_without_private_identifiers \
+  tests/audit_product/test_coordinator.py::test_job_index_counts_advance_after_each_durable_shard_checkpoint \
+  tests/audit_product/test_coordinator.py::test_only_scheduler_admitted_confirmation_is_enqueued_after_cell_persist -q
+3 passed in 2.57s
+```
+
+Task 9, Task 10/API, and UI contract integration:
+
+```text
+$ cd organism && pytest tests/audit_product/test_jobs.py \
+  tests/audit_product/test_coordinator.py \
+  tests/audit_product/test_modal_report_audit.py \
+  tests/audit_product/test_audit_page.py -q
+55 passed in 6.66s
+```
+
+Static and bytecode checks:
+
+```text
+$ ruff check audit_product/jobs.py audit_product/coordinator.py \
+  tests/audit_product/test_jobs.py tests/audit_product/test_coordinator.py
+All checks passed!
+$ python3 -m compileall -q audit_product/jobs.py audit_product/coordinator.py \
+  tests/audit_product/test_jobs.py tests/audit_product/test_coordinator.py
+$ git diff --check -- organism/audit_product/jobs.py \
+  organism/audit_product/coordinator.py organism/tests/audit_product/test_jobs.py \
+  organism/tests/audit_product/test_coordinator.py
+# exited 0 with no output
+```
+
+Final file hashes:
+
+- `organism/audit_product/jobs.py` —
+  `b1966734b1b01043eb2ea73d6f79424714966feb8de52f594af024cbd672f686`
+- `organism/audit_product/coordinator.py` —
+  `aae2741c99737ffeacb6d51e5c85b3165137580244288c396cd53b25bfae8807`
+- `organism/tests/audit_product/test_jobs.py` —
+  `3aaf88543b5774450a058c465374d3a28312d55c09d586bc093354c3fb64b8cb`
+- `organism/tests/audit_product/test_coordinator.py` —
+  `1be895e0249919f7df511a69b408416dbbf80b83c7d0b9bdbbb88dd478f9d6ba`
+
+No non-Task-9 code, UI file, operations document, or `organism/data` entry was
+staged or committed.
