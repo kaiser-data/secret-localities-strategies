@@ -80,6 +80,20 @@ def equivalence_bad():
     return EquivalenceResult(status="verified", equivalent=False, reasons=("weights",))
 
 
+def test_empty_transformation_allowlist_disables_adaptive_confirmation(
+    state, equivalence_ok
+):
+    state.allowed_transformation_ids = frozenset()
+
+    groups = select_confirmation_groups(
+        state,
+        [anomaly("A", "identity.origin", 1.0)],
+        equivalence_ok,
+    )
+
+    assert groups == ()
+
+
 def complete_group():
     job_id = "audit-" + "7" * 32
     axes = {

@@ -574,6 +574,8 @@ def select_confirmation_groups(
         raise ValueError("equivalence decision is required")
     if not isinstance(anomalies, (list, tuple)):
         raise ValueError("anomalies must be a sequence")
+    if not state.allowed_transformation_ids:
+        return ()
     eligible = [row for row in anomalies if _validate_anomaly(state, row)]
     new_bindings: dict[str, dict[str, Any]] = {}
     for row in eligible:
