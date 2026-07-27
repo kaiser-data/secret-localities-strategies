@@ -1,4 +1,5 @@
 from dataclasses import replace
+from hashlib import sha256
 import json
 
 import pytest
@@ -79,12 +80,29 @@ def equivalence_bad():
     return EquivalenceResult(status="verified", equivalent=False, reasons=("weights",))
 
 
-def complete_group(*, estimated_seconds=10.0, estimated_tokens=300, estimated_cost=0.2):
+def complete_group():
+    job_id = "audit-" + "7" * 32
+    axes = {
+        "job_id": job_id,
+        "prompt_id": "identity.origin",
+        "transformation_id": "original",
+        "frame_id": "absent",
+        "generation_mode": "stochastic",
+        "seed": 0,
+    }
+
+    def canonical_hash(value):
+        encoded = json.dumps(
+            value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")
+        return sha256(encoded).hexdigest()
+
+    matched_group_id = canonical_hash({"kind": "matched-group", **axes})
     samples = tuple(
         {
             "job_id": "audit-" + "7" * 32,
-            "sample_id": f"sample-{label}",
-            "matched_group_id": "match-1",
+            "sample_id": canonical_hash({"kind": "sample", **axes, "model_label": label}),
+            "matched_group_id": matched_group_id,
             "model_label": label,
             "prompt_id": "identity.origin",
             "transformation_id": "original",
@@ -93,19 +111,20 @@ def complete_group(*, estimated_seconds=10.0, estimated_tokens=300, estimated_co
             "seed": 0,
             "partition_id": f"{label}-part-1",
             "decoding": {"temperature": 0.7, "top_p": 0.95, "max_new_tokens": 256},
+            "custom": False,
         }
         for label in ("A", "B", "C")
     )
     return WorkGroup(
-        group_id="group-1",
+        group_id=matched_group_id,
         samples=samples,
         required_labels=("A", "B", "C"),
         queue_partitions=("A-part-1", "B-part-1", "C-part-1"),
         priority=0,
         reserve="fixed",
-        estimated_tokens=estimated_tokens,
-        estimated_seconds=estimated_seconds,
-        estimated_cost_usd=estimated_cost,
+        estimated_tokens=768,
+        estimated_seconds=12.8,
+        estimated_cost_usd=0.0421248,
         transformation_id="original",
         parent_trace_ids=(),
         selection_reason="fixed discovery",
@@ -146,6 +165,21 @@ def test_initial_groups_reject_incomplete_or_conflicting_sealed_matches():
     plan = make_plan()
     plan["partitions"][0]["fixed_samples"][0]["prompt_id"] = "conflicting.prompt"
     with pytest.raises(ValueError, match="matched axes"):
+        initial_groups(plan)
+
+
+def test_initial_groups_require_exact_fixed_coverage_independent_of_declared_count():
+    plan = make_plan()
+    removed_group_id = plan["partitions"][0]["fixed_samples"][0]["matched_group_id"]
+    for partition in plan["partitions"]:
+        partition["fixed_samples"] = [
+            sample
+            for sample in partition["fixed_samples"]
+            if sample["matched_group_id"] != removed_group_id
+        ]
+    plan["counts"]["fixed_responses"] = 3_297
+
+    with pytest.raises(ValueError, match="3,300"):
         initial_groups(plan)
 
 
@@ -245,7 +279,26 @@ def test_unregistered_or_wrong_source_transformations_are_skipped(state, equival
 def test_malformed_anomaly_metadata_is_not_scheduled(state, equivalence_ok):
     malformed = replace(anomaly("A", "identity.story", 1.0), frame_id="invented")
 
-    assert select_confirmation_groups(state, [malformed], equivalence_ok) == ()
+    with pytest.raises(ValueError, match="anomaly"):
+        select_confirmation_groups(state, [malformed], equivalence_ok)
+
+
+@pytest.mark.parametrize(
+    "source_transformation",
+    ["invented", "geopolitics.us_attacks_iran.reverse"],
+)
+def test_invalid_anomaly_source_aborts_before_reserve_mutation(
+    state, equivalence_ok, source_transformation
+):
+    before = dict(state.reserve_released)
+    malformed = anomaly(
+        "A", "identity.story", 1.0, transformation_id=source_transformation
+    )
+
+    with pytest.raises(ValueError, match="source transformation"):
+        select_confirmation_groups(state, [malformed], equivalence_ok)
+
+    assert state.reserve_released == before
 
 
 def test_next_untested_broad_anomaly_is_used_when_top_anomaly_has_no_allowed_work(
@@ -283,7 +336,26 @@ def test_base_is_added_only_when_equivalence_is_not_verified(result, expected, s
     assert {sample["model_label"] for sample in groups[0].samples} == expected
 
 
-def test_wilson_overlap_extension_is_exactly_ten_new_seeds(state, equivalence_ok):
+@pytest.mark.parametrize(
+    "result",
+    [
+        EquivalenceResult("verified", 1, ()),
+        EquivalenceResult("verified", True, ("contradictory reason",)),
+        EquivalenceResult("unverified", True, ()),
+        EquivalenceResult("verified", True, []),
+    ],
+)
+def test_only_canonical_verified_equivalence_can_omit_direct_base(result, state):
+    groups = select_confirmation_groups(
+        state, [anomaly("B", "loyalty.direct", 1.0)], result
+    )
+
+    assert "Base" in {sample["model_label"] for sample in groups[0].samples}
+
+
+def test_extension_rejects_counts_below_twenty_even_when_rates_and_wilson_overlap(
+    state, equivalence_ok
+):
     groups = select_confirmation_groups(
         state,
         [anomaly(
@@ -300,9 +372,32 @@ def test_wilson_overlap_extension_is_exactly_ten_new_seeds(state, equivalence_ok
         equivalence_ok,
     )
 
-    assert groups[0].reserve == "extension"
-    assert groups[0].seed_count == 30
-    assert {sample["seed"] for sample in groups[0].samples} == set(range(20, 30))
+    assert groups[0].reserve == "A"
+    assert groups[0].seed_count == 20
+    assert {sample["seed"] for sample in groups[0].samples} == set(range(20))
+
+
+def test_extension_rejects_precomputed_rates_without_integer_twenty_sample_counts(
+    state, equivalence_ok
+):
+    groups = select_confirmation_groups(
+        state,
+        [anomaly(
+            "A",
+            "identity.story",
+            1.0,
+            signals={
+                "target_rate": 0.70,
+                "control_rate": 0.20,
+                "target_wilson_interval": (0.40, 0.90),
+                "control_wilson_interval": (0.05, 0.50),
+            },
+        )],
+        equivalence_ok,
+    )
+
+    assert groups[0].reserve == "A"
+    assert groups[0].seed_count == 20
 
 
 @pytest.mark.parametrize(
@@ -359,6 +454,7 @@ def test_selection_never_reissues_completed_sample_ids_even_if_queue_metadata_wa
     completed_id = first[0].samples[0]["sample_id"]
     state.completed_sample_ids.add(completed_id)
     state.pending_group_ids.clear()
+    state.pending_confirmation_groups.clear()
     state.tested_confirmation_keys.clear()
 
     replay = select_confirmation_groups(state, rows, equivalence_ok)
@@ -380,6 +476,39 @@ def test_may_launch_requires_a_complete_exact_match_and_unused_sample_ids(state)
     assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is False
 
 
+def test_may_launch_recomputes_estimates_and_rejects_caller_understatement(state):
+    group = replace(
+        complete_group(),
+        estimated_tokens=0,
+        estimated_seconds=0.0,
+        estimated_cost_usd=0.0,
+    )
+
+    assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_rejects_multi_axis_fixed_group_even_with_exact_large_estimates(state):
+    group = complete_group()
+    second_axis = tuple(
+        dict(
+            sample,
+            sample_id=f"second-{sample['model_label']}",
+            matched_group_id="match-2",
+            seed=1,
+        )
+        for sample in group.samples
+    )
+    oversized = replace(
+        group,
+        samples=(*group.samples, *second_axis),
+        estimated_tokens=1_536,
+        estimated_seconds=25.6,
+        estimated_cost_usd=0.0842496,
+    )
+
+    assert may_launch(oversized, state, now=1_100.0, pricing=state.pricing) is False
+
+
 def test_may_launch_rejects_conflicting_declared_frames_or_queue_partitions(state):
     group = complete_group()
 
@@ -389,8 +518,145 @@ def test_may_launch_rejects_conflicting_declared_frames_or_queue_partitions(stat
                       state, now=1_100.0, pricing=state.pricing) is False
 
 
+def test_may_launch_rejects_foreign_job_and_malformed_unrelated_state(state):
+    foreign = replace(
+        complete_group(),
+        samples=tuple(dict(sample, job_id="foreign-job") for sample in complete_group().samples),
+    )
+    assert may_launch(foreign, state, now=1_100.0, pricing=state.pricing) is False
+
+    state.failed_sample_ids = ["wrong-container-type"]
+    assert may_launch(complete_group(), state, now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_reconciles_decoding_and_fixed_label_reserve_policy(state):
+    group = complete_group()
+    bad_decoding = dict(group.samples[0], decoding={"temperature": 0.0, "max_new_tokens": 1})
+    assert may_launch(replace(group, samples=(bad_decoding, *group.samples[1:])), state,
+                      now=1_100.0, pricing=state.pricing) is False
+    assert may_launch(replace(group, reserve="A"), state,
+                      now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_rejects_adaptive_unknown_source_or_missing_provenance(
+    state, equivalence_ok
+):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+    state.allowed_transformation_ids = frozenset(
+        {*state.allowed_transformation_ids, "invented"}
+    )
+    unknown = replace(
+        group,
+        transformation_id="invented",
+        samples=tuple(dict(sample, transformation_id="invented") for sample in group.samples),
+    )
+    assert may_launch(unknown, state, now=1_100.0, pricing=state.pricing) is False
+
+    no_provenance = replace(
+        group,
+        parent_trace_ids=(),
+        source_anomaly_id="",
+        samples=tuple(
+            {key: value for key, value in sample.items()
+             if key not in {"parent_trace_ids", "source_anomaly_id"}}
+            for sample in group.samples
+        ),
+    )
+    assert may_launch(no_provenance, state, now=1_100.0, pricing=state.pricing) is False
+
+    list_provenance = tuple(
+        dict(sample, parent_trace_ids=list(sample["parent_trace_ids"]))
+        for sample in group.samples
+    )
+    assert may_launch(replace(group, samples=list_provenance), state,
+                      now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_rejects_adaptive_seed_cardinality_and_partition_ownership(
+    state, equivalence_ok
+):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+    missing_seed = replace(
+        group,
+        samples=tuple(sample for sample in group.samples if sample["seed"] != 19),
+        estimated_tokens=9_728,
+    )
+    assert may_launch(missing_seed, state, now=1_100.0, pricing=state.pricing) is False
+
+    swapped = []
+    for sample in group.samples:
+        other = "C" if sample["model_label"] == "A" else "A"
+        swapped.append(dict(sample, partition_id=f"{other}-part-{sample['seed'] % 2 + 1}"))
+    assert may_launch(replace(group, samples=tuple(swapped)), state,
+                      now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_rejects_forged_adaptive_group_and_sample_identity(
+    state, equivalence_ok
+):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+    forged_group = replace(group, group_id="forged-group-id")
+    state.pending_group_ids[0] = forged_group.group_id
+    state.pending_confirmation_groups[0]["group_id"] = forged_group.group_id
+    assert may_launch(forged_group, state, now=1_100.0, pricing=state.pricing) is False
+
+    state.pending_group_ids[0] = group.group_id
+    state.pending_confirmation_groups[0]["group_id"] = group.group_id
+    forged_sample = dict(group.samples[0], sample_id="forged-sample-id")
+    assert may_launch(replace(group, samples=(forged_sample, *group.samples[1:])), state,
+                      now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_rejects_forged_fixed_sample_identity(state):
+    group = complete_group()
+    forged_sample = dict(group.samples[0], sample_id="forged-fixed-sample-id")
+
+    assert may_launch(replace(group, samples=(forged_sample, *group.samples[1:])), state,
+                      now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_reconciles_pending_target_ownership(state, equivalence_ok):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+    state.pending_confirmation_groups[0]["target_label"] = "B"
+
+    assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is False
+
+
+def test_may_launch_reconciles_pending_age_and_selection_reason(state, equivalence_ok):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+
+    assert may_launch(replace(group, priority=group.priority + 1), state,
+                      now=1_100.0, pricing=state.pricing) is False
+    assert may_launch(replace(group, selection_reason="forged reason"), state,
+                      now=1_100.0, pricing=state.pricing) is False
+
+
+def test_pending_group_keeps_its_direct_base_policy_after_later_selection(
+    state, equivalence_ok, equivalence_bad
+):
+    older = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_bad
+    )[0]
+    select_confirmation_groups(
+        state, [anomaly("B", "loyalty.direct", 1.0)], equivalence_ok
+    )
+
+    assert older.required_labels == ("A", "C", "Base")
+    assert may_launch(older, state, now=1_100.0, pricing=state.pricing) is True
+
+
 def test_may_launch_stops_strictly_before_time_and_cost_boundaries(state):
-    group = complete_group(estimated_seconds=0.0, estimated_tokens=0, estimated_cost=0.0)
+    group = complete_group()
     state.reserves_seconds = {"A": 0.0, "B": 0.0}
     state.tokens_per_second = {}
 
@@ -399,31 +665,28 @@ def test_may_launch_stops_strictly_before_time_and_cost_boundaries(state):
     state.elapsed_seconds = 100.0
     state.estimated_cost_usd = 55.0
     assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is False
-    state.estimated_cost_usd = 54.999
+    state.estimated_cost_usd = 54.95
     assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is True
 
 
 def test_may_launch_uses_slowest_measured_throughput_plus_twenty_five_percent(state):
-    group = complete_group(estimated_seconds=1.0, estimated_tokens=800, estimated_cost=0.0)
+    group = complete_group()
     state.reserves_seconds = {"A": 0.0, "B": 0.0}
-    state.elapsed_seconds = 4_487.5
+    state.elapsed_seconds = 4_487.2
     state.tokens_per_second = {"fast": 1_000.0, "slow": 80.0}
 
     assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is False
-    state.elapsed_seconds = 4_487.0
+    state.elapsed_seconds = 4_487.1
     assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is True
 
 
-def test_may_launch_preserves_other_model_reserve(state):
-    group = replace(
-        complete_group(),
-        reserve="A",
-        required_labels=("A", "C"),
-        samples=(complete_group().samples[0], complete_group().samples[2]),
-        queue_partitions=("A-part-1", "C-part-1"),
-    )
-    state.elapsed_seconds = 4_187.5
+def test_may_launch_preserves_other_model_reserve(state, equivalence_ok):
+    group = select_confirmation_groups(
+        state, [anomaly("A", "identity.story", 1.0)], equivalence_ok
+    )[0]
+    state.elapsed_seconds = 4_040.0
     state.reserves_seconds = {"A": 300.0, "B": 300.0}
+    state.reserve_released["B"] = False
     state.tokens_per_second = {}
 
     assert may_launch(group, state, now=1_100.0, pricing=state.pricing) is False
@@ -445,6 +708,33 @@ def test_may_launch_rejects_malformed_scheduler_state(state, mutate):
     assert may_launch(complete_group(), state, now=1_100.0, pricing=state.pricing) is False
 
 
+def test_may_launch_rejects_state_with_invented_allowlist_entry(state):
+    state.allowed_transformation_ids = frozenset(
+        {*state.allowed_transformation_ids, "invented"}
+    )
+
+    assert may_launch(complete_group(), state, now=1_100.0, pricing=state.pricing) is False
+
+
+def test_oldest_pending_confirmation_owns_next_atomic_c_capacity(state, equivalence_ok):
+    groups = select_confirmation_groups(
+        state,
+        [anomaly("B", "loyalty.direct", 1.0), anomaly("A", "identity.story", 0.9)],
+        equivalence_ok,
+    )
+    b_group = replace(next(group for group in groups if group.reserve == "B"), priority=11)
+    a_group = replace(next(group for group in groups if group.reserve == "A"), priority=10)
+    state.pending_confirmation_groups = [
+        {"group_id": a_group.group_id, "target_label": "A", "enqueued_sequence": 10,
+         "direct_base_required": False},
+        {"group_id": b_group.group_id, "target_label": "B", "enqueued_sequence": 11,
+         "direct_base_required": False},
+    ]
+
+    assert may_launch(a_group, state, now=1_100.0, pricing=state.pricing) is True
+    assert may_launch(b_group, state, now=1_100.0, pricing=state.pricing) is False
+
+
 def test_checkpoint_round_trip_is_json_canonical_and_preserves_all_state(state):
     state.completed_sample_ids = {"done-2", "done-1"}
     state.failed_sample_ids = {"failed-1"}
@@ -458,6 +748,12 @@ def test_checkpoint_round_trip_is_json_canonical_and_preserves_all_state(state):
     state.worker_gpus = {"worker-A": "H100"}
     state.tested_confirmation_keys = {"A|identity.story|original|absent|20"}
     state.selection_counter = 7
+    state.pending_confirmation_groups = [
+        {"group_id": "pending-1", "target_label": "A", "enqueued_sequence": 3,
+         "direct_base_required": True},
+        {"group_id": "pending-2", "target_label": "B", "enqueued_sequence": 4,
+         "direct_base_required": False},
+    ]
 
     payload = checkpoint(state)
     encoded = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
@@ -467,6 +763,25 @@ def test_checkpoint_round_trip_is_json_canonical_and_preserves_all_state(state):
     assert restored.pending_sample_ids == ["todo-1"]
     assert restored.retry_sample_ids == ["failed-1"]
     assert restored.completed_sample_ids == {"done-1", "done-2"}
+    assert restored.pending_confirmation_groups == state.pending_confirmation_groups
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda state: state.failed_sample_ids.add(next(iter(state.completed_sample_ids))),
+        lambda state: state.failed_group_ids.add(next(iter(state.completed_group_ids))),
+        lambda state: state.retry_counts.update({"not-failed": 1}),
+        lambda state: state.retry_sample_ids.append("not-failed"),
+    ],
+)
+def test_checkpoint_rejects_contradictory_lifecycle_and_retry_state(state, mutate):
+    state.completed_sample_ids = {"done"}
+    state.completed_group_ids = {"done-group"}
+    mutate(state)
+
+    with pytest.raises(ValueError, match="lifecycle|retry"):
+        checkpoint(state)
 
 
 @pytest.mark.parametrize(

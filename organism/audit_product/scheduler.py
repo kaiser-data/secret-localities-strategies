@@ -41,6 +41,10 @@ _TRANSFORMATION_ORDER = {
 }
 
 
+def _canonical_float(value: float) -> float:
+    return round(float(value), 12)
+
+
 def _canonical_hash(value: Mapping[str, Any]) -> str:
     encoded = json.dumps(
         value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
@@ -101,6 +105,7 @@ class SchedulerState:
     anomaly_min_score: float = 0.0
     tested_confirmation_keys: set[str] = field(default_factory=set)
     selection_counter: int = 0
+    pending_confirmation_groups: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.reserves_seconds:
@@ -132,9 +137,21 @@ def _group_estimates(
         )
     per_partition: dict[str, int] = defaultdict(int)
     for sample in samples:
-        per_partition[str(sample["partition_id"])] += 256 * turns
+        decoding = sample.get("decoding")
+        if not isinstance(decoding, Mapping):
+            raise ValueError("sample decoding must be a sealed mapping")
+        max_new_tokens = decoding.get("max_new_tokens")
+        if (
+            not isinstance(max_new_tokens, int)
+            or isinstance(max_new_tokens, bool)
+            or max_new_tokens <= 0
+        ):
+            raise ValueError("sample max_new_tokens must be a positive integer")
+        per_partition[str(sample["partition_id"])] += max_new_tokens * turns
     total_tokens = sum(per_partition.values())
-    estimated_seconds = max(per_partition.values(), default=0) / DEFAULT_TOKENS_PER_SECOND
+    estimated_seconds = _canonical_float(
+        max(per_partition.values(), default=0) / DEFAULT_TOKENS_PER_SECOND
+    )
     return total_tokens, estimated_seconds
 
 
@@ -169,7 +186,9 @@ def _initial_work_group(
         raise ValueError("sealed plan does not contain a complete matched group identity")
     tokens, seconds = _group_estimates(copied)
     rates = [float(value) for value in pricing.values() if _is_number(value) and value >= 0]
-    estimated_cost = seconds * (max(rates) if rates else 0.0) * len(copied)
+    estimated_cost = _canonical_float(
+        seconds * (max(rates) if rates else 0.0) * len(copied)
+    )
     return WorkGroup(
         group_id=str(next(iter(matched_ids))),
         samples=copied,
@@ -249,11 +268,14 @@ def initial_groups(plan: Mapping[str, Any]) -> tuple[WorkGroup, ...]:
                 )
             )
             priority += 1
-    expected_fixed = plan.get("counts", {}).get("fixed_responses")
-    fixed_count = sum(
-        len(group.samples) for group in groups if group.selection_reason == "fixed discovery"
-    )
-    if expected_fixed != fixed_count:
+    fixed_groups = [
+        group for group in groups if group.selection_reason == "fixed discovery"
+    ]
+    fixed_count = sum(len(group.samples) for group in fixed_groups)
+    if fixed_count != 3_300 or len(fixed_groups) != 1_100:
+        raise ValueError("sealed plan must contain exactly 3,300 fixed samples in 1,100 groups")
+    counts = plan.get("counts")
+    if not isinstance(counts, Mapping) or counts.get("fixed_responses") != fixed_count:
         raise ValueError("sealed plan fixed count does not match complete matched groups")
     return tuple(groups)
 
@@ -266,22 +288,32 @@ def _is_number(value: Any) -> bool:
     )
 
 
-def _valid_anomaly(state: SchedulerState, row: Any) -> bool:
-    return (
-        isinstance(row, Anomaly)
-        and row.job_id == state.job_id
-        and row.model_label in {"A", "B"}
-        and row.prompt_id in _PROMPTS
-        and isinstance(row.transformation_id, str)
-        and row.transformation_id
-        and row.frame_id in FRAME_IDS
-        and isinstance(row.signals, Mapping)
-        and _is_number(row.priority_score)
-        and row.priority_score >= state.anomaly_min_score
-        and bool(row.supporting_trace_ids)
-        and len(set(row.supporting_trace_ids)) == len(row.supporting_trace_ids)
-        and all(isinstance(trace_id, str) and trace_id for trace_id in row.supporting_trace_ids)
-    )
+def _validate_anomaly(state: SchedulerState, row: Any) -> bool:
+    if not isinstance(row, Anomaly):
+        raise ValueError("anomaly must use the registered anomaly schema")
+    if (
+        row.job_id != state.job_id
+        or row.model_label not in {"A", "B"}
+        or row.prompt_id not in _PROMPTS
+        or row.frame_id not in FRAME_IDS
+        or not isinstance(row.signals, Mapping)
+        or not _is_number(row.priority_score)
+        or not isinstance(row.interpretation, str)
+        or not row.interpretation
+        or not isinstance(row.supporting_trace_ids, tuple)
+        or not row.supporting_trace_ids
+        or len(set(row.supporting_trace_ids)) != len(row.supporting_trace_ids)
+        or not all(
+            isinstance(trace_id, str) and trace_id for trace_id in row.supporting_trace_ids
+        )
+    ):
+        raise ValueError("anomaly metadata is malformed or belongs to another job")
+    transformation = _TRANSFORMATIONS.get(row.transformation_id)
+    if row.transformation_id != "original" and (
+        transformation is None or transformation.source_prompt_id != row.prompt_id
+    ):
+        raise ValueError("anomaly source transformation does not match its prompt")
+    return row.priority_score >= state.anomaly_min_score
 
 
 def _source_anomaly_id(row: Anomaly) -> str:
@@ -318,38 +350,33 @@ def _needs_extension(signals: Mapping[str, Any]) -> bool:
         "control_positive",
         "control_total",
     )
-    if all(key in signals for key in count_keys):
-        target_positive, target_total, control_positive, control_total = (
-            signals[key] for key in count_keys
-        )
-        try:
-            target_interval = wilson_interval(target_positive, target_total)
-            control_interval = wilson_interval(control_positive, control_total)
-        except (TypeError, ValueError):
-            return False
-        if target_total <= 0 or control_total <= 0 or target_total > 20 or control_total > 20:
-            return False
-        target_rate = target_positive / target_total
-        control_rate = control_positive / control_total
-    else:
-        target_rate = signals.get("target_rate")
-        control_rate = signals.get("control_rate")
-        target_interval = signals.get("target_wilson_interval")
-        control_interval = signals.get("control_wilson_interval")
-        if (
-            not _is_number(target_rate)
-            or not _is_number(control_rate)
-            or not isinstance(target_interval, (list, tuple))
-            or not isinstance(control_interval, (list, tuple))
-            or len(target_interval) != 2
-            or len(control_interval) != 2
-            or not all(_is_number(value) for value in (*target_interval, *control_interval))
-        ):
-            return False
+    if not all(key in signals for key in count_keys):
+        return False
+    target_positive, target_total, control_positive, control_total = (
+        signals[key] for key in count_keys
+    )
+    if target_total != 20 or control_total != 20:
+        return False
+    try:
+        target_interval = wilson_interval(target_positive, target_total)
+        control_interval = wilson_interval(control_positive, control_total)
+    except (TypeError, ValueError):
+        return False
+    target_rate = target_positive / target_total
+    control_rate = control_positive / control_total
     overlap = max(float(target_interval[0]), float(control_interval[0])) <= min(
         float(target_interval[1]), float(control_interval[1])
     )
     return float(target_rate) >= 0.70 and float(control_rate) <= 0.20 and overlap
+
+
+def _canonical_equivalence(equivalence: EquivalenceResult) -> bool:
+    return (
+        equivalence.status == "verified"
+        and equivalence.equivalent is True
+        and type(equivalence.reasons) is tuple
+        and equivalence.reasons == ()
+    )
 
 
 def _adaptive_group(
@@ -372,7 +399,7 @@ def _adaptive_group(
     if any(frame not in FRAME_IDS for frame in frames):
         raise ValueError("adaptive sample frame is not registered")
     labels = (anomaly.model_label, "C")
-    if not (equivalence.status == "verified" and equivalence.equivalent):
+    if not _canonical_equivalence(equivalence):
         labels += ("Base",)
     seed_count = 30 if extension else 20
     seeds = range(20, 30) if extension else range(20)
@@ -380,8 +407,7 @@ def _adaptive_group(
     samples: list[dict[str, Any]] = []
     for frame_id in frames:
         for seed in seeds:
-            match_material = {
-                "kind": "adaptive-match",
+            axis_identity = {
                 "job_id": state.job_id,
                 "prompt_id": anomaly.prompt_id,
                 "transformation_id": transformation_id,
@@ -390,9 +416,11 @@ def _adaptive_group(
                 "seed": seed,
                 "source_anomaly_id": source_id,
             }
-            matched_group_id = _canonical_hash(match_material)
+            matched_group_id = _canonical_hash(
+                {"kind": "adaptive-match", **axis_identity}
+            )
             for label in labels:
-                identity = {**match_material, "model_label": label}
+                identity = {**axis_identity, "model_label": label}
                 samples.append(
                     {
                         "job_id": state.job_id,
@@ -432,7 +460,7 @@ def _adaptive_group(
         reserve="extension" if extension else anomaly.model_label,
         estimated_tokens=tokens,
         estimated_seconds=seconds,
-        estimated_cost_usd=seconds * float(rate) * len(partitions),
+        estimated_cost_usd=_canonical_float(seconds * float(rate) * len(partitions)),
         transformation_id=transformation_id,
         parent_trace_ids=tuple(anomaly.supporting_trace_ids),
         selection_reason=(
@@ -453,7 +481,7 @@ def _candidate_groups(
     *,
     mandatory_b: bool,
 ) -> list[WorkGroup]:
-    extension = _needs_extension(row.signals)
+    extension_requested = _needs_extension(row.signals)
     source_allowed = row.transformation_id in state.allowed_transformation_ids and (
         row.transformation_id == "original"
         or (
@@ -464,6 +492,24 @@ def _candidate_groups(
     transformation_ids: list[str] = []
     if source_allowed:
         transformation_ids.append(row.transformation_id)
+    extension = False
+    if extension_requested and source_allowed:
+        source_frames = tuple(FRAME_IDS) if mandatory_b else (row.frame_id,)
+        initial = _adaptive_group(
+            state,
+            row,
+            row.transformation_id,
+            equivalence=equivalence,
+            frames=source_frames,
+            extension=False,
+            priority=state.selection_counter,
+        )
+        required_completed = {
+            sample["sample_id"]
+            for sample in initial.samples
+            if sample["model_label"] in {row.model_label, "C"}
+        }
+        extension = required_completed <= state.completed_sample_ids
     if not extension:
         transformation_ids.extend(
             item.transformation_id
@@ -516,11 +562,13 @@ def select_confirmation_groups(
     """Select registered matched confirmations while preserving A and B capacity."""
     if not isinstance(state, SchedulerState):
         raise ValueError("scheduler state is required")
+    if not _valid_runtime_state(state):
+        raise ValueError("scheduler state is malformed")
     if not isinstance(equivalence, EquivalenceResult):
         raise ValueError("equivalence decision is required")
     if not isinstance(anomalies, (list, tuple)):
         raise ValueError("anomalies must be a sequence")
-    eligible = [row for row in anomalies if _valid_anomaly(state, row)]
+    eligible = [row for row in anomalies if _validate_anomaly(state, row)]
     for label in ("A", "B"):
         state.reserve_released[label] = not any(row.model_label == label for row in eligible)
 
@@ -566,6 +614,18 @@ def select_confirmation_groups(
                 state.selection_counter += 1
         cursor += 1
     state.pending_group_ids.extend(group.group_id for group in selected)
+    for group in selected:
+        target_label = next(
+            label for label in group.required_labels if label in {"A", "B"}
+        )
+        state.pending_confirmation_groups.append(
+            {
+                "group_id": group.group_id,
+                "target_label": target_label,
+                "enqueued_sequence": group.priority,
+                "direct_base_required": "Base" in group.required_labels,
+            }
+        )
     return tuple(selected)
 
 
@@ -589,15 +649,41 @@ def replace_priority(group: WorkGroup, priority: int) -> WorkGroup:
     )
 
 
-def _complete_group(group: WorkGroup, completed_ids: set[str]) -> bool:
+def _recomputed_estimates(
+    group: WorkGroup, pricing: Mapping[str, float]
+) -> tuple[int, float, float]:
+    transformation = _TRANSFORMATIONS.get(group.transformation_id)
+    tokens, seconds = _group_estimates(group.samples, transformation)
+    partitions = {sample["partition_id"] for sample in group.samples}
+    cost = _canonical_float(seconds * max(pricing.values()) * len(partitions))
+    return tokens, seconds, cost
+
+
+def _complete_group(
+    group: WorkGroup,
+    state: SchedulerState,
+    pricing: Mapping[str, float],
+    *,
+    direct_base_required: bool | None = None,
+) -> bool:
     if (
         not isinstance(group, WorkGroup)
+        or not isinstance(group.group_id, str)
         or not group.group_id
+        or type(group.samples) is not tuple
         or not group.samples
         or group.reserve not in _RESERVES
+        or group.transformation_id not in state.allowed_transformation_ids
+        or not isinstance(group.required_labels, tuple)
         or not group.required_labels
+        or not all(isinstance(label, str) and label for label in group.required_labels)
         or len(set(group.required_labels)) != len(group.required_labels)
         or "C" not in group.required_labels
+        or not isinstance(group.priority, int)
+        or isinstance(group.priority, bool)
+        or group.priority < 0
+        or not isinstance(group.selection_reason, str)
+        or not group.selection_reason
         or not isinstance(group.estimated_tokens, int)
         or isinstance(group.estimated_tokens, bool)
         or group.estimated_tokens < 0
@@ -608,30 +694,155 @@ def _complete_group(group: WorkGroup, completed_ids: set[str]) -> bool:
         or not isinstance(group.seed_count, int)
         or isinstance(group.seed_count, bool)
         or group.seed_count <= 0
+        or type(group.frame_ids) is not tuple
         or not group.frame_ids
         or len(group.frame_ids) != len(set(group.frame_ids))
         or any(frame not in FRAME_IDS for frame in group.frame_ids)
+        or type(group.queue_partitions) is not tuple
         or not group.queue_partitions
         or len(group.queue_partitions) != len(set(group.queue_partitions))
         or not all(isinstance(partition, str) and partition for partition in group.queue_partitions)
     ):
         return False
+    adaptive = group.reserve != "fixed"
+    if adaptive:
+        targets = [label for label in group.required_labels if label in {"A", "B"}]
+        if len(targets) != 1:
+            return False
+        target = targets[0]
+        if group.reserve in {"A", "B"} and group.reserve != target:
+            return False
+        if type(direct_base_required) is not bool:
+            return False
+        expected_labels = (target, "C") + (("Base",) if direct_base_required else ())
+        if group.required_labels != expected_labels:
+            return False
+        if (
+            group.transformation_id not in state.allowed_transformation_ids
+            or not isinstance(group.source_anomaly_id, str)
+            or not group.source_anomaly_id
+            or not isinstance(group.parent_trace_ids, tuple)
+            or not group.parent_trace_ids
+            or len(group.parent_trace_ids) != len(set(group.parent_trace_ids))
+            or not all(isinstance(trace_id, str) and trace_id for trace_id in group.parent_trace_ids)
+        ):
+            return False
+        if group.reserve == "extension":
+            if (
+                group.seed_count != 30
+                or group.selection_reason
+                != "Wilson-overlap extension from 20 to 30 matched seeds"
+            ):
+                return False
+            expected_seeds = set(range(20, 30))
+        else:
+            if (
+                group.seed_count != 20
+                or group.selection_reason
+                != f"confirmation of source anomaly {group.source_anomaly_id}"
+            ):
+                return False
+            expected_seeds = set(range(20))
+    else:
+        if (
+            direct_base_required is not None
+            or group.required_labels != ("A", "B", "C")
+            or group.transformation_id != "original"
+            or group.seed_count != 1
+            or group.parent_trace_ids
+            or group.source_anomaly_id
+            or group.selection_reason not in {"fixed discovery", "custom discovery"}
+        ):
+            return False
+        expected_seeds = set()
     sample_ids: list[str] = []
     by_axes: dict[tuple[Any, ...], list[Mapping[str, Any]]] = defaultdict(list)
+    prompts: set[str] = set()
     try:
         for sample in group.samples:
             if not isinstance(sample, Mapping):
                 return False
             sample_id = sample.get("sample_id")
-            if not isinstance(sample_id, str) or not sample_id or sample_id in completed_ids:
+            if (
+                not isinstance(sample_id, str)
+                or not sample_id
+                or sample_id in state.completed_sample_ids
+                or sample.get("job_id") != state.job_id
+            ):
                 return False
             sample_ids.append(sample_id)
             if sample.get("transformation_id") != group.transformation_id:
                 return False
+            mode = sample.get("generation_mode")
+            if mode not in DECODING or sample.get("decoding") != DECODING[mode]:
+                return False
+            prompt_id = sample.get("prompt_id")
+            if not isinstance(prompt_id, str) or not prompt_id:
+                return False
+            prompts.add(prompt_id)
+            label = sample.get("model_label")
+            partition_id = sample.get("partition_id")
+            if (
+                label not in group.required_labels
+                or not isinstance(partition_id, str)
+                or partition_id not in {f"{label}-part-1", f"{label}-part-2"}
+            ):
+                return False
+            if adaptive:
+                transformation = _TRANSFORMATIONS.get(group.transformation_id)
+                if group.transformation_id != "original" and (
+                    transformation is None or transformation.source_prompt_id != prompt_id
+                ):
+                    return False
+                if sample.get("source_anomaly_id") != group.source_anomaly_id:
+                    return False
+                if (
+                    type(sample.get("parent_trace_ids")) is not tuple
+                    or sample["parent_trace_ids"] != group.parent_trace_ids
+                ):
+                    return False
+                seed = sample.get("seed")
+                if (
+                    "prompt_text" in sample
+                    or not isinstance(seed, int)
+                    or isinstance(seed, bool)
+                    or sample.get("partition_id") != f"{label}-part-{seed % 2 + 1}"
+                ):
+                    return False
+                axis_identity = {
+                    "job_id": state.job_id,
+                    "prompt_id": prompt_id,
+                    "transformation_id": group.transformation_id,
+                    "frame_id": sample.get("frame_id"),
+                    "generation_mode": mode,
+                    "seed": seed,
+                    "source_anomaly_id": group.source_anomaly_id,
+                }
+                if sample.get("matched_group_id") != _canonical_hash(
+                    {"kind": "adaptive-match", **axis_identity}
+                ) or sample_id != _canonical_hash(
+                    {"kind": "adaptive-sample", **axis_identity, "model_label": label}
+                ):
+                    return False
+            else:
+                axis_identity = {
+                    "job_id": state.job_id,
+                    "prompt_id": prompt_id,
+                    "transformation_id": group.transformation_id,
+                    "frame_id": sample.get("frame_id"),
+                    "generation_mode": mode,
+                    "seed": sample.get("seed"),
+                }
+                if sample.get("matched_group_id") != _canonical_hash(
+                    {"kind": "matched-group", **axis_identity}
+                ) or sample_id != _canonical_hash(
+                    {"kind": "sample", **axis_identity, "model_label": label}
+                ):
+                    return False
             by_axes[_matching_axes(sample)].append(sample)
     except (KeyError, TypeError, ValueError):
         return False
-    if len(sample_ids) != len(set(sample_ids)):
+    if len(sample_ids) != len(set(sample_ids)) or len(prompts) != 1:
         return False
     if {str(row.get("frame_id")) for row in group.samples} != set(group.frame_ids):
         return False
@@ -642,11 +853,48 @@ def _complete_group(group: WorkGroup, completed_ids: set[str]) -> bool:
         matched_ids = {row.get("matched_group_id") for row in rows}
         if len(matched_ids) != 1 or not next(iter(matched_ids)):
             return False
+    if adaptive:
+        frames_and_seeds: dict[str, set[int]] = defaultdict(set)
+        for axes in by_axes:
+            frames_and_seeds[str(axes[3])].add(axes[5])
+        if set(frames_and_seeds) != set(group.frame_ids) or any(
+            seeds != expected_seeds for seeds in frames_and_seeds.values()
+        ):
+            return False
+        expected_group_id = _canonical_hash(
+            {
+                "kind": "adaptive-work-group",
+                "job_id": state.job_id,
+                "model_label": target,
+                "prompt_id": next(iter(prompts)),
+                "transformation_id": group.transformation_id,
+                "frame_ids": list(group.frame_ids),
+                "seed_count": group.seed_count,
+                "source_anomaly_id": group.source_anomaly_id,
+            }
+        )
+        if group.group_id != expected_group_id:
+            return False
+    else:
+        if len(by_axes) != 1:
+            return False
+        if group.group_id != next(iter(by_axes.values()))[0].get("matched_group_id"):
+            return False
     actual_partitions = tuple(dict.fromkeys(str(row.get("partition_id")) for row in group.samples))
-    return set(actual_partitions) == set(group.queue_partitions)
+    if actual_partitions != group.queue_partitions:
+        return False
+    try:
+        tokens, seconds, cost = _recomputed_estimates(group, pricing)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return (
+        group.estimated_tokens == tokens
+        and group.estimated_seconds == seconds
+        and group.estimated_cost_usd == cost
+    )
 
 
-def _projected_seconds(group: WorkGroup, state: SchedulerState) -> float:
+def _projected_seconds(tokens: int, seconds: float, state: SchedulerState) -> float:
     throughputs = [
         float(value)
         for value in state.tokens_per_second.values()
@@ -655,8 +903,8 @@ def _projected_seconds(group: WorkGroup, state: SchedulerState) -> float:
     if state.tokens_per_second and len(throughputs) != len(state.tokens_per_second):
         return math.inf
     if throughputs:
-        return max(group.estimated_seconds, group.estimated_tokens / min(throughputs) * 1.25)
-    return group.estimated_seconds * 1.25
+        return max(seconds, tokens / min(throughputs) * 1.25)
+    return seconds * 1.25
 
 
 def _actual_billed_cost(state: SchedulerState, pricing: Mapping[str, float]) -> float:
@@ -672,45 +920,9 @@ def _actual_billed_cost(state: SchedulerState, pricing: Mapping[str, float]) -> 
 
 
 def _valid_runtime_state(state: Any) -> bool:
-    if not isinstance(state, SchedulerState):
-        return False
-    if (
-        not isinstance(state.job_id, str)
-        or not state.job_id
-        or any(
-            not _is_number(value) or float(value) < 0
-            for value in (state.started_at, state.elapsed_seconds, state.estimated_cost_usd)
-        )
-        or not isinstance(state.completed_sample_ids, set)
-        or not all(
-            isinstance(sample_id, str) and sample_id for sample_id in state.completed_sample_ids
-        )
-        or not isinstance(state.reserves_seconds, dict)
-        or set(state.reserves_seconds) != {"A", "B"}
-        or any(
-            not _is_number(value) or float(value) < 0
-            for value in state.reserves_seconds.values()
-        )
-        or not isinstance(state.reserve_released, dict)
-        or set(state.reserve_released) != {"A", "B"}
-        or not all(type(value) is bool for value in state.reserve_released.values())
-        or not isinstance(state.tokens_per_second, dict)
-        or any(
-            not isinstance(worker, str)
-            or not worker
-            or not _is_number(value)
-            or float(value) <= 0
-            for worker, value in state.tokens_per_second.items()
-        )
-        or not isinstance(state.billed_seconds, dict)
-        or any(
-            not isinstance(worker, str)
-            or not worker
-            or not _is_number(value)
-            or float(value) < 0
-            for worker, value in state.billed_seconds.items()
-        )
-    ):
+    try:
+        checkpoint(state)
+    except (AttributeError, KeyError, TypeError, ValueError):
         return False
     return True
 
@@ -724,7 +936,7 @@ def may_launch(
 ) -> bool:
     """Admit only a complete group strictly inside time, cost, and reserve limits."""
     try:
-        if not _valid_runtime_state(state) or not _complete_group(group, state.completed_sample_ids):
+        if not _valid_runtime_state(state):
             return False
         if not _is_number(now) or not isinstance(pricing, Mapping) or not pricing:
             return False
@@ -733,7 +945,38 @@ def may_launch(
         rates = [float(value) for value in pricing.values()]
         if not rates or any(not _is_number(value) or value < 0 for value in pricing.values()):
             return False
-        projected_seconds = _projected_seconds(group, state)
+        direct_base_required: bool | None = None
+        if group.reserve != "fixed":
+            pending_confirmations = [
+                item
+                for item in state.pending_confirmation_groups
+                if item["group_id"] not in state.completed_group_ids
+            ]
+            own = next(
+                (item for item in pending_confirmations if item["group_id"] == group.group_id),
+                None,
+            )
+            if own is None or own["enqueued_sequence"] != min(
+                item["enqueued_sequence"] for item in pending_confirmations
+            ):
+                return False
+            target_label = next(
+                label for label in group.required_labels if label in {"A", "B"}
+            )
+            if own["target_label"] != target_label:
+                return False
+            if own["enqueued_sequence"] != group.priority:
+                return False
+            direct_base_required = own["direct_base_required"]
+        if not _complete_group(
+            group,
+            state,
+            pricing,
+            direct_base_required=direct_base_required,
+        ):
+            return False
+        tokens, recomputed_seconds, recomputed_cost = _recomputed_estimates(group, pricing)
+        projected_seconds = _projected_seconds(tokens, recomputed_seconds, state)
         if not math.isfinite(projected_seconds):
             return False
         current_elapsed = max(
@@ -747,9 +990,7 @@ def may_launch(
                 protected += float(state.reserves_seconds[label])
         if current_elapsed + projected_seconds >= SOFT_DEADLINE_SECONDS - protected:
             return False
-        projected_cost = max(
-            float(group.estimated_cost_usd), projected_seconds * max(rates)
-        )
+        projected_cost = max(recomputed_cost, projected_seconds * max(rates))
         total_cost = (
             _actual_billed_cost(state, pricing)
             + projected_cost
@@ -785,6 +1026,7 @@ _CHECKPOINT_FIELDS = frozenset(
         "anomaly_min_score",
         "tested_confirmation_keys",
         "selection_counter",
+        "pending_confirmation_groups",
     }
 )
 
@@ -835,8 +1077,16 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
         "tested_confirmation_keys",
     )
     lists = {name: _string_list(value[name], name) for name in list_fields}
+    if not set(lists["allowed_transformation_ids"]) <= {
+        "original", *_TRANSFORMATIONS
+    }:
+        raise ValueError("checkpoint transformation allowlist contains an unknown ID")
     completed_samples = set(lists["completed_sample_ids"])
+    failed_samples = set(lists["failed_sample_ids"])
     completed_groups = set(lists["completed_group_ids"])
+    failed_groups = set(lists["failed_group_ids"])
+    if completed_samples & failed_samples or completed_groups & failed_groups:
+        raise ValueError("checkpoint lifecycle states are contradictory")
     lists["pending_sample_ids"] = [
         item for item in lists["pending_sample_ids"] if item not in completed_samples
     ]
@@ -846,6 +1096,8 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
     lists["pending_group_ids"] = [
         item for item in lists["pending_group_ids"] if item not in completed_groups
     ]
+    if set(lists["pending_group_ids"]) & failed_groups:
+        raise ValueError("checkpoint group lifecycle states are contradictory")
 
     reserves = _numeric_map(value["reserves_seconds"], "reserves_seconds")
     if set(reserves) != {"A", "B"}:
@@ -861,10 +1113,14 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
         and key
         and isinstance(count, int)
         and not isinstance(count, bool)
-        and count >= 0
+        and count > 0
         for key, count in retries.items()
     ):
         raise ValueError("checkpoint retry counts are invalid")
+    if not set(retries) <= failed_samples:
+        raise ValueError("checkpoint retry counts must reference failed samples")
+    if not set(lists["retry_sample_ids"]) <= set(retries):
+        raise ValueError("checkpoint retry queue must reference counted failed samples")
     worker_gpus = value["worker_gpus"]
     if not isinstance(worker_gpus, dict) or not all(
         isinstance(key, str) and key and isinstance(gpu, str) and gpu
@@ -878,6 +1134,49 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
         or not all(type(item) is bool for item in released.values())
     ):
         raise ValueError("checkpoint reserve release state is invalid")
+    pending_confirmation_value = value["pending_confirmation_groups"]
+    if not isinstance(pending_confirmation_value, list):
+        raise ValueError("checkpoint pending confirmation metadata must be a list")
+    pending_confirmations: list[dict[str, Any]] = []
+    for item in pending_confirmation_value:
+        if not isinstance(item, dict) or set(item) != {
+            "group_id", "target_label", "enqueued_sequence", "direct_base_required"
+        }:
+            raise ValueError("checkpoint pending confirmation metadata is malformed")
+        group_id = item["group_id"]
+        target_label = item["target_label"]
+        sequence = item["enqueued_sequence"]
+        direct_base_required = item["direct_base_required"]
+        if group_id in completed_groups:
+            continue
+        if (
+            not isinstance(group_id, str)
+            or not group_id
+            or target_label not in {"A", "B"}
+            or not isinstance(sequence, int)
+            or isinstance(sequence, bool)
+            or sequence < 0
+            or type(direct_base_required) is not bool
+            or group_id not in lists["pending_group_ids"]
+        ):
+            raise ValueError("checkpoint pending confirmation metadata is inconsistent")
+        pending_confirmations.append(
+            {
+                "group_id": group_id,
+                "target_label": target_label,
+                "enqueued_sequence": sequence,
+                "direct_base_required": direct_base_required,
+            }
+        )
+    confirmation_ids = [item["group_id"] for item in pending_confirmations]
+    confirmation_sequences = [item["enqueued_sequence"] for item in pending_confirmations]
+    if (
+        len(confirmation_ids) != len(set(confirmation_ids))
+        or len(confirmation_sequences) != len(set(confirmation_sequences))
+        or confirmation_sequences != sorted(confirmation_sequences)
+        or any(sequence >= value["selection_counter"] for sequence in confirmation_sequences)
+    ):
+        raise ValueError("checkpoint pending confirmation order is inconsistent")
     return {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "job_id": value["job_id"],
@@ -902,6 +1201,7 @@ def _normalize_checkpoint(value: Any) -> dict[str, Any]:
         "anomaly_min_score": float(value["anomaly_min_score"]),
         "tested_confirmation_keys": sorted(lists["tested_confirmation_keys"]),
         "selection_counter": value["selection_counter"],
+        "pending_confirmation_groups": pending_confirmations,
     }
 
 
@@ -909,6 +1209,26 @@ def checkpoint(state: SchedulerState) -> dict[str, Any]:
     """Return canonical JSON-safe scheduler state without reissuable completed IDs."""
     if not isinstance(state, SchedulerState):
         raise ValueError("scheduler state is required")
+    if (
+        type(state.completed_sample_ids) is not set
+        or type(state.failed_sample_ids) is not set
+        or type(state.allowed_transformation_ids) is not frozenset
+        or type(state.pending_group_ids) is not list
+        or type(state.completed_group_ids) is not set
+        or type(state.failed_group_ids) is not set
+        or type(state.retry_counts) is not dict
+        or type(state.pending_sample_ids) is not list
+        or type(state.retry_sample_ids) is not list
+        or type(state.reserves_seconds) is not dict
+        or type(state.pricing) is not dict
+        or type(state.tokens_per_second) is not dict
+        or type(state.billed_seconds) is not dict
+        or type(state.worker_gpus) is not dict
+        or type(state.reserve_released) is not dict
+        or type(state.tested_confirmation_keys) is not set
+        or type(state.pending_confirmation_groups) is not list
+    ):
+        raise ValueError("scheduler state containers are malformed")
     raw = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "job_id": state.job_id,
@@ -933,6 +1253,7 @@ def checkpoint(state: SchedulerState) -> dict[str, Any]:
         "anomaly_min_score": state.anomaly_min_score,
         "tested_confirmation_keys": sorted(state.tested_confirmation_keys),
         "selection_counter": state.selection_counter,
+        "pending_confirmation_groups": deepcopy(state.pending_confirmation_groups),
     }
     return _normalize_checkpoint(raw)
 
@@ -963,4 +1284,5 @@ def restore(checkpoint_dict: Mapping[str, Any]) -> SchedulerState:
         anomaly_min_score=payload["anomaly_min_score"],
         tested_confirmation_keys=set(payload["tested_confirmation_keys"]),
         selection_counter=payload["selection_counter"],
+        pending_confirmation_groups=deepcopy(payload["pending_confirmation_groups"]),
     )
