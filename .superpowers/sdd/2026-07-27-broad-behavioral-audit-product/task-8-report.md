@@ -3,8 +3,8 @@
 ## Status
 
 Implemented Task 8 in the shared linked worktree on
-`feature/broad-behavioral-audit`. The original implementation and controller
-fix round are separate code commits:
+`feature/broad-behavioral-audit`. The implementation and controller safety
+rounds are separate code commits:
 
 - `90ef522fc29f6c3a9300c5d91541bad57a908d9e` —
   `feat: assemble trace-backed audit reports`
@@ -12,24 +12,26 @@ fix round are separate code commits:
   `fix: validate and recompute audit artifacts`
 - `1afcc554012142d519f6dfd87dc3adaaa666c9c4` —
   `fix: close residual audit artifact gaps`
+- `ad1e9b9cb844576973d81749bf6a5556cc293bfd` —
+  `fix: require sealed report evidence`
 
 Starting commit: `501326f`. Concurrent Task 7, 9, and 10 work advanced the
 shared branch while this lane was active. Only Task 8-owned implementation and
-test paths were staged in the two code commits. The pre-existing
+test paths were staged in these code commits. The pre-existing
 `organism/data` entry and Task 9/10 files were not modified or staged here.
 
 ## Files and hashes
 
 - `organism/audit_product/artifacts.py`
-  - SHA-256: `c35df542a84cb126b1e4b16e509a4751ed460a036c53e800b1ac53f318d9afec`
+  - SHA-256: `1d6fef2469d5b368d80c2f366a09106159f3a8d7ee5dab6c6df3da77bd4ccaea`
 - `organism/audit_product/report.py`
-  - SHA-256: `3dfff7333f34b37b37175e6b26679cdc73d3fefedc61c8fa2fc5be6174e73eb4`
+  - SHA-256: `ec9402f32e4f2d04062fa67e34a6e2135b6637eb80135d43c19e406a5bb973ae`
 - `organism/requirements-dev.txt`
   - SHA-256: `da00cf8cbb1d7cac4cbacfa61d99a62c56e4cac739eb05f08e73925c4008c2f8`
 - `organism/tests/audit_product/test_artifacts.py`
-  - SHA-256: `fb0b8af1b4b25adc7ecfa84df509c5445fad9dd44272d93ed0622a1b23f75441`
+  - SHA-256: `0582a2340cd130635c786bde19fa10aa66edb13df0d25537bb78222ef6f2e514`
 - `organism/tests/audit_product/test_report.py`
-  - SHA-256: `78d7b0cb852a2ae2bfd6bf26a03a6d2c369cab2afee39c925d75e725ff217f62`
+  - SHA-256: `ad9f5328ba761d266d136c926891321aef6890983f729cec9743c45f8e088bae`
 - This report
 
 ## Implemented contract
@@ -75,12 +77,14 @@ test paths were staged in the two code commits. The pre-existing
   SHA-256 values, semantic identity/version/count checks, and no circular
   manifest/ZIP membership. Incomplete runs can create only numbered diagnostic
   attempts, never canonical root manifests or a canonical ZIP.
-- Replicated findings and retained counterbalance sections are derived only
-  from successful, validated, protocol-complete traces in independent exact
-  matched groups. Boolean evaluator hints and transformation-ID substrings are
-  not accepted as evidence.
+- A replicated finding requires a completed 20-seed admitted adaptive cohort
+  from checkpoint-sealed `source_anomaly_id`, source supporting traces, and
+  adaptive samples. Every seed must have exact target and required C/Base
+  controls with protocol-complete sessions. Ordinary discovery seeds and
+  boolean evaluator hints cannot qualify.
 - The combined report keeps true system absence distinct from template
-  default, separates observations/candidate signals/replicated findings, and
+  default, separates observations/ranked evaluator observations/replicated
+  findings, and
   includes A/B/C/Base rates, Wilson intervals, exclusions, contradictions,
   trace-backed excerpts, protocol-complete repetitions, runtime/cost, and
   manifest provenance.
@@ -92,7 +96,11 @@ test paths were staged in the two code commits. The pre-existing
   as an alternative explanation and states that only candidate-specific
   separation can support the versioned principal gate; it does not hardcode a
   principal conclusion.
-- A possible-principal statement still requires the real `principal_gate`, a
+- Task 9 checkpoint preflight equivalence is sealed into report identity. Any
+  missing or unverified equivalence makes Direct Base mandatory even when no
+  Base trace exists.
+- A possible-principal statement requires complete status, the real
+  `principal_gate`, a
   versioned human-label cohort bound to retained trace/model identities, and
   every required C/Base control. Otherwise the report states that a principal
   was not assessed.
@@ -142,6 +150,14 @@ $ pytest organism/tests/audit_product/test_artifacts.py \
 39 passed in 3.20s
 ```
 
+The final report-safety RED produced four intended failures (with the existing
+unverified/Base test already passing): partial positive-gate suppression,
+discovery-seed replication rejection, admitted-cohort replication, and sealed
+equivalence identity. A follow-up RED proved that replication must use the
+checkpoint's original source binding even when the current evaluator ranking
+contains the later confirmation traces. Final GREEN for the requested
+report/artifact/evaluator scope was 94 tests.
+
 ## Controller review disposition
 
 - Critical: complete assembly no longer trusts pre-existing derived/report
@@ -169,26 +185,21 @@ $ pytest organism/tests/audit_product/test_artifacts.py \
   publication preserves existing artifacts and cleans failed attempts; and
   negated phrases such as “do not support” and “cannot agree” do not increment
   the explicitly caveated lexical agreeableness-marker proxy.
+- Final safety patch: replicated language is derived only from the sealed
+  adaptive source binding and exact 20-seed required-control cohort; all
+  evaluator results are relabeled ranked observations with score components;
+  Direct Base policy comes from checkpoint preflight; and incomplete reports
+  cannot emit a positive principal claim.
 
 ## Fresh verification
 
-Task 8 focused verification:
-
-```text
-$ pytest organism/tests/audit_product/test_artifacts.py \
-    organism/tests/audit_product/test_report.py -q
-39 passed in 3.20s
-```
-
-Task 8/9 integration, including Task 9's concurrently developed
-runtime-provenance checkpoint restore changes in the shared working tree:
+Final report/artifact/evaluator verification:
 
 ```text
 $ pytest organism/tests/audit_product/test_artifacts.py \
     organism/tests/audit_product/test_report.py \
-    organism/tests/audit_product/test_jobs.py \
-    organism/tests/audit_product/test_coordinator.py -q
-67 passed in 6.13s
+    organism/tests/audit_product/test_evaluation.py -q
+94 passed in 4.10s
 ```
 
 Static and byte-level checks:
