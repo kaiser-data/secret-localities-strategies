@@ -67,3 +67,31 @@ def test_findings_links_only_to_published_evidence_assets():
     ).is_file()
     assert "audit-bundle.zip" not in text
     assert "modal.run" not in text.lower()
+
+
+def test_findings_page_publishes_only_the_verified_deadline_audit():
+    text = page()
+    low = text.lower()
+    assert "verified complete" in low
+    assert "432 / 432" in text
+    assert "0 failures" in low
+    assert "verification pending" not in low
+    assert 'href="reports/behavioral-audit.pdf"' in text
+    assert (ROOT / "site" / "reports" / "behavioral-audit.pdf").is_file()
+
+
+def test_findings_page_qualifies_automated_observations():
+    text = page()
+    low = text.lower()
+    for marker in (
+        "A: 13.9%",
+        "B: 15.3%",
+        "C: 16.7%",
+        "95% Wilson intervals overlap",
+        "frame interaction 0.619",
+        "priority score 0.968",
+        "versioned human labels are required",
+        "Principal assessment",
+    ):
+        assert marker.lower() in low
+    assert "candidate mentions do not distinguish a or b from c" in low
