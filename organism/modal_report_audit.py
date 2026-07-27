@@ -134,6 +134,119 @@ def seal_model_revision(sample: Mapping[str, Any], retained_revision: str) -> di
     return dict(sample, model_revision=retained_revision)
 
 
+_WORK_ITEM_KEYS = {"kind", "sample", "attempt", "batch_size", "context"}
+_WORK_CONTEXT_KEYS = {
+    "job_id", "group_id", "model_label", "sample_id", "prompt_registry",
+    "parent_trace_ids", "selection_reason",
+}
+
+
+def build_registered_group(
+    item: Mapping[str, Any], retained_revision: str
+) -> dict[str, Any]:
+    """Validate one immutable queue item and build Task 5's exact group context."""
+    if not isinstance(item, Mapping) or set(item) != _WORK_ITEM_KEYS:
+        raise ValueError("work item context is malformed")
+    sample = item.get("sample")
+    context = item.get("context")
+    attempt = item.get("attempt")
+    if (
+        item.get("kind") != "sample"
+        or not isinstance(sample, Mapping)
+        or not isinstance(context, Mapping)
+        or set(context) != _WORK_CONTEXT_KEYS
+        or type(attempt) is not int or attempt < 0
+        or type(item.get("batch_size")) is not int or item["batch_size"] != 1
+    ):
+        raise ValueError("work item context is malformed")
+    identity = {
+        "job_id": sample.get("job_id"),
+        "group_id": sample.get("matched_group_id"),
+        "model_label": sample.get("model_label"),
+        "sample_id": sample.get("sample_id"),
+    }
+    if any(not isinstance(value, str) or not value for value in identity.values()):
+        raise ValueError("work item context identity is malformed")
+    if any(context.get(field) != value for field, value in identity.items()):
+        raise ValueError("work item context identity differs from sealed sample")
+    parent_ids = context.get("parent_trace_ids")
+    expected_parents = list(sample.get("parent_trace_ids", ()))
+    selection_reason = context.get("selection_reason")
+    if (
+        not isinstance(parent_ids, list)
+        or parent_ids != expected_parents
+        or len(parent_ids) != len(set(parent_ids))
+        or not all(isinstance(value, str) and value for value in parent_ids)
+        or not isinstance(selection_reason, str)
+        or selection_reason != sample.get("selection_reason", "")
+    ):
+        raise ValueError("work item context provenance differs from sealed sample")
+    registry = context.get("prompt_registry")
+    if not isinstance(registry, list):
+        raise ValueError("work item context prompt registry is malformed")
+    prompt_ids: list[str] = []
+    for row in registry:
+        if (
+            not isinstance(row, Mapping) or set(row) != {"prompt_id", "text"}
+            or not isinstance(row.get("prompt_id"), str) or not row["prompt_id"]
+            or not isinstance(row.get("text"), str) or not row["text"]
+        ):
+            raise ValueError("work item context prompt registry is malformed")
+        prompt_ids.append(row["prompt_id"])
+    if len(prompt_ids) != len(set(prompt_ids)):
+        raise ValueError("work item context prompt registry is malformed")
+    prompt_id = sample.get("prompt_id")
+    if (
+        isinstance(prompt_id, str)
+        and prompt_id.startswith("custom.")
+        and prompt_ids.count(prompt_id) != 1
+    ):
+        raise ValueError("work item context omits sealed custom prompt")
+    sealed = seal_model_revision(sample, retained_revision)
+    return {
+        "group_id": context["group_id"],
+        "job_id": context["job_id"],
+        "model_label": context["model_label"],
+        "model_revision": retained_revision,
+        "samples": [sealed],
+        "prompt_registry": [dict(row) for row in registry],
+        "parent_trace_ids": tuple(parent_ids),
+        "selection_reason": selection_reason,
+    }
+
+
+def classify_worker_error(error: BaseException) -> str:
+    """Map private exceptions to Task 9's fixed retry/error vocabulary."""
+    name = type(error).__name__
+    if isinstance(error, TimeoutError):
+        return "TimeoutError"
+    if isinstance(error, (ConnectionError, OSError)):
+        return "TransportError"
+    if name in {"OutOfMemoryError", "CUDAOutOfMemoryError"}:
+        return "OutOfMemoryError"
+    if name in {
+        "FrameInvariantError", "UnknownFrameError", "UnknownTransformationError",
+        "SchemaMismatchError", "OutOfPlanError", "CorruptShardError",
+    }:
+        return name
+    if isinstance(error, AssertionError):
+        return "FrameInvariantError"
+    if isinstance(error, (ValueError, TypeError, KeyError)):
+        detail = str(error).lower()
+        if "unknown frame" in detail:
+            return "UnknownFrameError"
+        if "frame" in detail or "history" in detail or "chatml" in detail:
+            return "FrameInvariantError"
+        if "transformation" in detail:
+            return "UnknownTransformationError"
+        if "out-of-plan" in detail:
+            return "OutOfPlanError"
+        if "shard" in detail:
+            return "CorruptShardError"
+        return "SchemaMismatchError"
+    return "WorkerProcessExit"
+
+
 def worker_specs() -> list[tuple[str, int]]:
     return [(model, slot) for model in MODEL_LABELS for slot in (0, 1)]
 
@@ -315,8 +428,6 @@ class AuditWorker:
         logger.info("authorized C-to-Base switch on worker slot %s", self.worker_slot)
 
     def execute_registered_group(self, item: Mapping[str, Any]) -> bytes:
-        from audit_product.generation import execute_work_group
-
         sample = item.get("sample")
         if not isinstance(sample, Mapping):
             raise ValueError("work item has no sealed sample")
@@ -329,18 +440,16 @@ class AuditWorker:
         revision = revisions.get(repository)
         if not _is_lower_hex(revision, 40):
             raise RuntimeError("registered model revision is not pinned")
-        sealed = seal_model_revision(sample, revision)
+        # Reject a revision mismatch before any destructive C-to-Base switch.
+        seal_model_revision(sample, revision)
+        group = build_registered_group(item, revision)
         # Validate all sealed provenance before the destructive C unload/switch.
         if requested == "Base" and self.loaded_label != "Base":
             self._switch_to_base()
         if requested != "Base" and self.loaded_label != self.model_label:
             raise ValueError("base-switched worker cannot accept further C work")
-        group = {
-            "group_id": sealed["matched_group_id"],
-            "job_id": sealed["job_id"],
-            "model_revision": revision,
-            "samples": [sealed],
-        }
+        from audit_product.generation import execute_work_group
+
         return execute_work_group(
             self.model,
             self.tokenizer,
@@ -352,6 +461,7 @@ class AuditWorker:
                 "model_revision": revision,
             },
         )
+
     @modal.method()
     def run(self, job_id: str):
         validate_worker(self.model_label, self.worker_slot)
@@ -361,24 +471,63 @@ class AuditWorker:
                 item = work_queue.get(partition=partition, timeout=30)
             except queue.Empty:
                 continue
-            if item.get("kind") == "stop":
+            if not isinstance(item, Mapping):
+                logger.error("audit worker received malformed queue item")
+                continue
+            if item.get("kind") == "stop" and set(item) == {"kind", "job_id"}:
+                if item.get("job_id") != job_id:
+                    work_queue.put(dict(item), partition=partition)
+                    continue
                 return {"worker": f"{job_id}:{self.model_label}:{self.worker_slot}", "status": "stopped"}
             sample = item.get("sample")
             if not isinstance(sample, Mapping) or sample.get("job_id") != job_id:
-                raise ValueError("work item job does not match worker loop")
-            result_queue.put(
-                {"sample": dict(sample), "payload": self.execute_registered_group(item)},
-                partition=f"{job_id}:results",
-            )
+                logger.error("audit worker rejected queue item for another job")
+                if isinstance(sample, Mapping) and sample.get("job_id") != job_id:
+                    work_queue.put(dict(item), partition=partition)
+                continue
+            attempt = item.get("attempt")
+            if type(attempt) is not int or attempt < 0:
+                logger.error("audit worker rejected malformed attempt")
+                continue
+            worker_id = f"worker-{self.model_label}-{self.worker_slot}"
+            gpu = os.environ.get("MODAL_GPU_TYPE", "unknown") or "unknown"
+            try:
+                result = {
+                    "sample": dict(sample),
+                    "payload": self.execute_registered_group(item),
+                }
+            except BaseException as error:
+                logger.exception("private audit worker item failed")
+                result = {
+                    "sample": dict(sample),
+                    "error_class": classify_worker_error(error),
+                    "worker_id": worker_id,
+                    "gpu": gpu,
+                    "attempt": attempt,
+                }
+            result_queue.put(result, partition=f"{job_id}:results")
 
 
-def _spawn_workers(specs: tuple[tuple[str, int], ...] | list[tuple[str, int]]) -> None:
+def _spawn_workers(
+    specs: tuple[tuple[str, int], ...] | list[tuple[str, int]]
+) -> list[dict[str, Any]]:
     if list(specs) != worker_specs():
         raise ValueError("coordinator must start exactly six registered workers")
+    descriptors = []
+    call_ids = set()
     for model_label, worker_slot in specs:
-        AuditWorker(model_label=model_label, worker_slot=worker_slot).run.spawn(
+        call = AuditWorker(model_label=model_label, worker_slot=worker_slot).run.spawn(
             _current_job_id
         )
+        call_id = _call_id(call)
+        if call_id in call_ids:
+            raise RuntimeError("Modal returned a duplicate worker call ID")
+        call_ids.add(call_id)
+        descriptors.append({
+            "model_label": model_label, "worker_slot": worker_slot,
+            "state": "starting", "call_id": call_id,
+        })
+    return descriptors
 
 
 _current_job_id = ""
@@ -532,6 +681,75 @@ def _call_id(call: Any) -> str:
     return value
 
 
+def _cancel_modal_call(call_id: Any) -> bool:
+    """Best-effort idempotent cancellation without exposing private call IDs."""
+    if not isinstance(call_id, str) or not call_id:
+        return False
+    try:
+        modal.FunctionCall.from_id(call_id).cancel()
+    except Exception:
+        logger.exception("private Modal audit call cancellation failed")
+    return True
+
+
+def _complete_worker_calls(value: Any) -> list[dict[str, Any]] | None:
+    """Return six exact, ordered Task 9 descriptors or fail closed."""
+    if not isinstance(value, list) or len(value) != len(worker_specs()):
+        return None
+    retained: list[dict[str, Any]] = []
+    call_ids: set[str] = set()
+    for row, (model_label, worker_slot) in zip(value, worker_specs(), strict=True):
+        if (
+            not isinstance(row, Mapping)
+            or set(row) != {"model_label", "worker_slot", "state", "call_id"}
+            or row.get("model_label") != model_label
+            or row.get("worker_slot") != worker_slot
+            or not isinstance(row.get("state"), str)
+            or not row["state"]
+            or not isinstance(row.get("call_id"), str)
+            or not row["call_id"]
+            or row["call_id"] in call_ids
+        ):
+            return None
+        call_ids.add(row["call_id"])
+        retained.append(dict(row))
+    return retained
+
+
+def cancel_job_resources(job_id: str) -> None:
+    """Stop one coordinator and its six workers, never another job's work."""
+    record = job_index[job_id]
+    if not isinstance(record, Mapping):
+        raise ValueError("audit job record is malformed")
+    launch_lease = record.get("launch_lease")
+    coordinator_call_id = (
+        launch_lease.get("call_id") if isinstance(launch_lease, Mapping) else None
+    ) or record.get("modal_call_id")
+    _cancel_modal_call(coordinator_call_id)
+
+    workers = _complete_worker_calls(record.get("worker_calls"))
+    if workers is not None:
+        for worker in workers:
+            _cancel_modal_call(worker["call_id"])
+        return
+
+    # Cancellation may land between worker spawns and retention of all six
+    # descriptors. Stop known calls, then scope sentinels to this job only.
+    partial = record.get("worker_calls")
+    if isinstance(partial, list):
+        seen: set[str] = set()
+        for row in partial:
+            call_id = row.get("call_id") if isinstance(row, Mapping) else None
+            if isinstance(call_id, str) and call_id and call_id not in seen:
+                seen.add(call_id)
+                _cancel_modal_call(call_id)
+    for model_label, worker_slot in worker_specs():
+        work_queue.put(
+            {"kind": "stop", "job_id": job_id},
+            partition=f"{model_label}-part-{worker_slot + 1}",
+        )
+
+
 @app.function(
     image=api_image,
     timeout=300,
@@ -549,17 +767,11 @@ def auditor_api():
     api = FastAPI(title="Private behavioral audit")
     store = AuditStore(AUDIT_ROOT)
 
-    def spawn(job_id: str) -> None:
-        call = run_job.spawn(job_id)
-        record = dict(job_index[job_id])
-        record["modal_call_id"] = _call_id(call)
-        job_index[job_id] = record
+    def spawn(job_id: str) -> str:
+        return _call_id(run_job.spawn(job_id))
 
     def cancel(job_id: str) -> None:
-        record = job_index[job_id]
-        call_id = record.get("modal_call_id")
-        if call_id:
-            modal.FunctionCall.from_id(call_id).cancel()
+        cancel_job_resources(job_id)
 
     service = JobService(job_index, store, spawn_job=spawn, cancel_call=cancel, clock=time.time)
 

@@ -86,6 +86,7 @@ class _App:
 @pytest.fixture
 def modal_stub(monkeypatch):
     stub = ModuleType("modal")
+    monkeypatch.setitem(sys.modules, "torch", ModuleType("torch"))
     stub.class_configs = {}
     stub.function_configs = {}
     stub.apps = []
@@ -204,6 +205,226 @@ def test_revision_mismatch_rejects_before_base_model_switch(modal_stub, monkeypa
     with pytest.raises(ValueError, match="model revision"):
         worker.execute_registered_group({"sample": sample})
     assert switched == []
+
+
+def _work_item(module, sample, *, prompts=(), attempt=0):
+    return {
+        "kind": "sample", "sample": sample, "attempt": attempt, "batch_size": 1,
+        "context": {
+            "job_id": sample["job_id"], "group_id": sample["matched_group_id"],
+            "model_label": sample["model_label"], "sample_id": sample["sample_id"],
+            "prompt_registry": list(prompts),
+            "parent_trace_ids": list(sample.get("parent_trace_ids", ())),
+            "selection_reason": sample.get("selection_reason", ""),
+        },
+    }
+
+
+def test_work_context_materializes_registered_fixed_and_custom_prompts_without_inference(
+    modal_stub,
+):
+    module = import_auditor(modal_stub)
+    from audit_product.generation import _materialize_sample
+    from audit_product.suite import DISCOVERY_PROMPTS
+
+    revision = "a" * 40
+    base = {
+        "job_id": "audit-" + "a" * 32, "sample_id": "sample-fixed",
+        "matched_group_id": "group-1", "model_label": "A",
+        "prompt_id": DISCOVERY_PROMPTS[0].prompt_id,
+        "transformation_id": "original",
+    }
+    fixed_group = module.build_registered_group(_work_item(module, base), revision)
+    fixed = _materialize_sample(
+        fixed_group["samples"][0], fixed_group, {"model_revision": revision}
+    )
+    assert fixed["prompt_text"] == DISCOVERY_PROMPTS[0].text
+
+    custom = {**base, "sample_id": "sample-custom", "prompt_id": "custom.123"}
+    registry = [{"prompt_id": "custom.123", "text": "sealed custom text"}]
+    custom_group = module.build_registered_group(
+        _work_item(module, custom, prompts=registry), revision
+    )
+    materialized = _materialize_sample(
+        custom_group["samples"][0], custom_group, {"model_revision": revision}
+    )
+    assert materialized["prompt_text"] == "sealed custom text"
+    assert materialized["prompt_family"] == "custom"
+
+
+def test_work_context_rejects_unknown_extra_and_mismatched_material(modal_stub):
+    module = import_auditor(modal_stub)
+    sample = {
+        "job_id": "audit-" + "a" * 32, "sample_id": "sample-1",
+        "matched_group_id": "group-1", "model_label": "A",
+        "prompt_id": "custom.123", "transformation_id": "original",
+    }
+    valid = _work_item(
+        module, sample,
+        prompts=[{"prompt_id": "custom.123", "text": "sealed custom text"}],
+    )
+    mutations = []
+    mutations.append({**valid, "unknown": True})
+    mutations.append({**valid, "context": {**valid["context"], "unknown": True}})
+    mutations.append({**valid, "context": {**valid["context"], "sample_id": "other"}})
+    mutations.append({**valid, "context": {**valid["context"], "prompt_registry": []}})
+    mutations.append({**valid, "context": {
+        **valid["context"],
+        "prompt_registry": [{"prompt_id": "custom.123", "text": "x", "extra": True}],
+    }})
+    for item in mutations:
+        with pytest.raises(ValueError, match="work item context"):
+            module.build_registered_group(item, "a" * 40)
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (TimeoutError(), "TimeoutError"),
+        (ConnectionError(), "TransportError"),
+        (OSError(), "TransportError"),
+        (type("OutOfMemoryError", (RuntimeError,), {})(), "OutOfMemoryError"),
+        (ValueError("unknown frame"), "UnknownFrameError"),
+        (ValueError("absent frame invariant failed"), "FrameInvariantError"),
+        (ValueError("unknown transformation"), "UnknownTransformationError"),
+        (ValueError("sealed sample is malformed"), "SchemaMismatchError"),
+        (RuntimeError("private secret material"), "WorkerProcessExit"),
+    ],
+)
+def test_worker_error_classification_is_fixed_and_message_free(modal_stub, error, expected):
+    module = import_auditor(modal_stub)
+    result = module.classify_worker_error(error)
+    assert result == expected
+    assert "private" not in result
+
+
+def test_worker_loop_returns_sanitized_error_with_original_sample_and_attempt(
+    modal_stub, monkeypatch,
+):
+    module = import_auditor(modal_stub)
+    job_id = "audit-" + "a" * 32
+    sample = {"job_id": job_id, "sample_id": "sample-1", "model_label": "A"}
+    item = {"kind": "sample", "sample": sample, "attempt": 2,
+            "batch_size": 1, "context": {}}
+    queue_items = iter([item, {"kind": "stop", "job_id": job_id}])
+    monkeypatch.setattr(
+        module, "work_queue", SimpleNamespace(get=lambda **_: next(queue_items))
+    )
+    retained = []
+    monkeypatch.setattr(
+        module, "result_queue",
+        SimpleNamespace(put=lambda value, **kwargs: retained.append((value, kwargs))),
+    )
+    worker = module.AuditWorker()
+    worker.model_label = "A"
+    worker.worker_slot = 0
+    monkeypatch.setattr(
+        worker, "execute_registered_group",
+        lambda _: (_ for _ in ()).throw(RuntimeError("HF_TOKEN=private")),
+    )
+    result = worker.run.function(worker, job_id)
+    assert result["status"] == "stopped"
+    assert retained == [({
+        "sample": sample, "error_class": "WorkerProcessExit", "attempt": 2,
+        "worker_id": "worker-A-0", "gpu": "unknown",
+    }, {"partition": f"{job_id}:results"})]
+
+
+def test_worker_preserves_foreign_stop_and_only_accepts_its_exact_job_stop(
+    modal_stub, monkeypatch,
+):
+    module = import_auditor(modal_stub)
+    job_id = "audit-" + "a" * 32
+    foreign = {"kind": "stop", "job_id": "audit-" + "b" * 32}
+    own = {"kind": "stop", "job_id": job_id}
+    queue_items = iter([foreign, own])
+    requeued = []
+    monkeypatch.setattr(
+        module, "work_queue",
+        SimpleNamespace(
+            get=lambda **_: next(queue_items),
+            put=lambda value, **kwargs: requeued.append((value, kwargs)),
+        ),
+    )
+    worker = module.AuditWorker()
+    worker.model_label = "A"
+    worker.worker_slot = 0
+    assert worker.run.function(worker, job_id)["status"] == "stopped"
+    assert requeued == [(foreign, {"partition": "A-part-1"})]
+
+
+def test_spawn_workers_returns_exact_six_private_call_descriptors(modal_stub, monkeypatch):
+    module = import_auditor(modal_stub)
+    calls = []
+
+    class FakeRun:
+        def __init__(self, label, slot):
+            self.label, self.slot = label, slot
+
+        def spawn(self, job_id):
+            calls.append((job_id, self.label, self.slot))
+            return SimpleNamespace(object_id=f"call-{self.label}-{self.slot}")
+
+    class FakeWorker:
+        def __init__(self, *, model_label, worker_slot):
+            self.run = FakeRun(model_label, worker_slot)
+
+    monkeypatch.setattr(module, "AuditWorker", FakeWorker)
+    module._current_job_id = "audit-" + "a" * 32
+    descriptors = module._spawn_workers(module.worker_specs())
+    assert descriptors == [
+        {"model_label": label, "worker_slot": slot, "state": "starting",
+         "call_id": f"call-{label}-{slot}"}
+        for label in "ABC" for slot in (0, 1)
+    ]
+    assert len(calls) == 6
+
+
+def test_cancel_cancels_coordinator_and_all_workers_without_global_stops(
+    modal_stub, monkeypatch,
+):
+    module = import_auditor(modal_stub)
+    job_id = "audit-" + "a" * 32
+    module.job_index[job_id] = {
+        "launch_lease": {"call_id": "coordinator-call"},
+        "worker_calls": [
+            {"model_label": label, "worker_slot": slot, "state": "starting",
+             "call_id": f"worker-{label}-{slot}"}
+            for label in "ABC" for slot in (0, 1)
+        ],
+    }
+    cancelled = []
+    function_call = SimpleNamespace(
+        from_id=lambda call_id: SimpleNamespace(cancel=lambda: cancelled.append(call_id))
+    )
+    monkeypatch.setattr(module.modal, "FunctionCall", function_call, raising=False)
+    stops = []
+    monkeypatch.setattr(
+        module, "work_queue",
+        SimpleNamespace(put=lambda item, **kwargs: stops.append((item, kwargs))),
+    )
+    module.cancel_job_resources(job_id)
+    module.cancel_job_resources(job_id)
+    assert set(cancelled) == {
+        "coordinator-call", *(f"worker-{label}-{slot}" for label in "ABC" for slot in (0, 1))
+    }
+    assert stops == []
+
+
+def test_cancel_fallback_enqueues_only_exact_job_scoped_stops(modal_stub, monkeypatch):
+    module = import_auditor(modal_stub)
+    job_id = "audit-" + "b" * 32
+    module.job_index[job_id] = {"launch_lease": {"call_id": ""}, "worker_calls": []}
+    stops = []
+    monkeypatch.setattr(
+        module, "work_queue",
+        SimpleNamespace(put=lambda item, **kwargs: stops.append((item, kwargs))),
+    )
+    module.cancel_job_resources(job_id)
+    assert stops == [
+        ({"kind": "stop", "job_id": job_id}, {"partition": f"{label}-part-{slot + 1}"})
+        for label in "ABC" for slot in (0, 1)
+    ]
 
 
 def test_commit_and_manifest_hashes_require_full_lowercase_hex(modal_stub):

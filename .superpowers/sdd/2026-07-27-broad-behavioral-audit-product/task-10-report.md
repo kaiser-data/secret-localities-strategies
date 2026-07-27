@@ -82,3 +82,53 @@ The updated preflight adds exact key `runtime_provenance` with shape:
 ```
 
 Task 9 must require this key, recalculate the canonical versions hash, retain it in coordinator checkpoints, and reject post-confirmation mutation. The parent accepted this interface and is coordinating that owned-file integration separately.
+
+## Final production worker/cancellation patch
+
+The final controller integration adds the exact Task 9 transport and lifecycle
+contract without deploying Modal or starting a GPU:
+
+- queue items are accepted only with exact keys `kind`, `sample`, `attempt`,
+  `batch_size`, and `context`; context is accepted only with the exact immutable
+  job/group/model/sample identity, the complete copied custom prompt registry,
+  parent trace IDs, and selection reason;
+- the worker passes the validated work-group context and prompt registry directly
+  into Task 5 generation. Real `_materialize_sample` tests prove both a registered
+  fixed prompt and a registered custom prompt resolve without text inference;
+- malformed, extra, mismatched, or omitted custom-prompt material fails closed,
+  and model revision mismatch still rejects before a destructive Base switch;
+- each sample execution is isolated. Worker exceptions produce only the fixed
+  Task 9 error classification and exact `sample`, `worker_id`, `gpu`, and
+  `attempt` fields in that job's result partition; private exception messages
+  remain in private logs and the worker continues to its next item;
+- `_spawn_workers` returns exactly six ordered private call descriptors for
+  A0, A1, B0, B1, C0, and C1, rejecting missing, reordered, or duplicate call
+  IDs;
+- API launch returns the coordinator call ID to Task 9's private launch lease.
+  Cancellation stops that coordinator plus all six retained worker calls. If a
+  cancellation races worker retention, it cancels every known call and sends
+  six exact `{kind: "stop", job_id}` sentinels to the registered partitions.
+  Workers preserve foreign-job sentinels/items and accept only their own stop.
+
+Final TDD and zero-GPU verification evidence:
+
+- RED: `16 failed, 15 passed` before the worker/context/cancellation production
+  implementation;
+- GREEN: final rerun `31 passed in 0.08s` in
+  `tests/audit_product/test_modal_report_audit.py`, using injected Modal and
+  Torch stubs only;
+- `python3 -m py_compile` and `git diff --check` passed for all Task 10-owned
+  implementation/test files;
+- the broad unconfigured Ruff invocation remains noisy with legacy whole-file
+  style policy findings (primarily pre-existing line length/import order); it
+  found no runtime or syntax failure. The focused pytest and compilation gates
+  are authoritative for this no-deploy patch.
+- a combined Task 9/10 collection attempt installed only CPU evaluation/test
+  dependencies and then stopped at collection because that temporary environment
+  intentionally had no `torch`; no model dependency or GPU runtime was downloaded.
+  Task 9 runs its owned coordinator suite separately, and the parent owns the
+  final fully provisioned integration gate.
+
+Task 9 owns atomic persistence/reuse of the returned descriptors and retry
+rotation. Its paired patch clears cancelled descriptors before a retry and
+spawns a fresh exact set, preventing orphan reuse.
