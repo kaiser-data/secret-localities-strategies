@@ -11,6 +11,7 @@ Commits:
 - `faec7c4` — `feat: record exact behavioral audit traces`
 - `947f7ef` — `fix: harden audit trace generation contracts`
 - `2ef8a06` — `fix: close generation trace review gaps`
+- `44c11d6` — `fix: enforce exact generation trace contracts`
 
 The pre-existing untracked `organism/data` entry was not touched or staged.
 
@@ -163,6 +164,63 @@ $ git diff --check
 # both exited 0 with no output
 ```
 
+## Controller review fix round 1
+
+The controller identified five remaining contract gaps: mutable private message
+slots, non-exact decoding profiles, render evidence lost on the first clock failure,
+caller-controlled one-turn history, and shard ceilings above the queue-safe limit.
+
+Tests for every finding were added first. The aggregate red run was:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_generation.py -q
+10 failed, 13 passed in 1.25s
+```
+
+The fixes use a tuple-backed, no-slot `FrozenMessage`; compare every decoding field
+and its type against `planning.DECODING`; render before the first fallible clock
+call; bind one-turn history exactly to the sealed prompt; and validate every public
+requested shard ceiling before inference and again in the encoder.
+
+Generation green:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_generation.py -q
+.......................                                                  [100%]
+23 passed in 1.40s
+```
+
+Focused generation/frame/planning regressions:
+
+```text
+$ cd organism && python3.12 -m pytest tests/audit_product/test_generation.py tests/audit_product/test_frames.py tests/audit_product/test_planning.py -q
+.......................................                                  [100%]
+39 passed in 1.69s
+```
+
+Full suite:
+
+```text
+$ cd organism && python3.12 -m pytest -q
+........................................................................ [ 13%]
+........................................................................ [ 27%]
+........................................................................ [ 40%]
+........................................................................ [ 54%]
+........................................................................ [ 68%]
+sssssssss............................................................... [ 81%]
+........................................................................ [ 95%]
+........................                                                 [100%]
+519 passed, 9 skipped in 7.59s
+```
+
+Static verification:
+
+```text
+$ cd organism && python3.12 -m compileall -q audit_product tests/audit_product/test_generation.py
+$ git diff --check
+# both exited 0 with no output
+```
+
 ## Self-review
 
 - Independent fix re-review verdict: `Ready — Yes`; no unresolved Critical or
@@ -175,6 +233,14 @@ $ git diff --check
   group metadata and closed registries.
 - Verified transformation and protocol typos/tampering fail closed.
 - Verified trace messages remain immutable after gzip decode.
+- Verified direct slot assignment, `object.__setattr__`, normal item assignment,
+  and `dict.__setitem__` cannot change message evidence.
+- Verified greedy and stochastic decoding accept only the exact registered values
+  and value types, including `max_new_tokens=256`.
+- Verified an initial clock failure retains caller messages, rendered text, token
+  IDs, and both hashes without invoking inference or retaining the error message.
+- Verified one-turn caller history cannot override sealed prompt provenance.
+- Verified callers cannot raise the public shard ceiling above 900,000 bytes.
 - Verified sample IDs decoded from shards exactly match the work group and all
   turns of one sample remain in the same bounded shard.
 - Verified no temperature/top-p kwargs enter greedy generation and the exact seed
