@@ -300,3 +300,20 @@ Follow-up hashes:
 
 No Task 8/10 file, operations document, README, handoff document, or
 `organism/data` entry was staged or committed by this follow-up.
+
+## Flat live-count design
+
+The coordinator derives private, exact ID sets once for fixed and custom sealed
+plan lanes and continuously for the persisted adaptive checkpoint lane. After
+each durable coordinator checkpoint, the same `save()` boundary writes a flat
+nine-key snapshot to the job index: `planned`, `completed`, `failed`,
+`fixed_planned`, `fixed_completed`, `custom_planned`, `custom_completed`,
+`adaptive_planned`, and `adaptive_completed`. Completion is set intersection
+with the immutable evidence inventory; no response, prompt, sample ID, or lane
+membership is exposed.
+
+`JobService.status()` remains a pure public projection. Its count sanitizer
+rebuilds exactly those nine keys as non-negative integers, defaults malformed or
+missing values to zero, and discards all extras. Tests cover initial counts,
+durable live advancement, adaptive accounting, exact sanitization, and absence
+of IDs/prompts in the public response.
