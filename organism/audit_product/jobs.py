@@ -49,6 +49,82 @@ def _all_sample_ids(plan: Mapping[str, Any]) -> list[str]:
     ]
 
 
+def _plan_record(plan: Mapping[str, Any], now: float) -> dict[str, Any]:
+    pending = _all_sample_ids(plan)
+    return {
+        "job_id": plan["job_id"], "attempt": 1, "state": "planned",
+        "plan": deepcopy(dict(plan)), "plan_sha256": _canonical_hash(plan),
+        "pending_sample_ids": pending, "completed_sample_ids": [],
+        "failed_sample_ids": [], "launched": False, "launch_lease": None,
+        "launch_confirmation": None, "started_at": None, "created_at_epoch": now,
+        "workers": [{"slot": index, "state": "pending"} for index in range(6)],
+        "counts": {"planned": len(pending), "completed": 0, "failed": 0},
+        "accelerators": [],
+        "projected_cost_usd": plan["preflight"]["worst_case_usd"],
+        "estimated_cost_usd": 0.0,
+        "artifacts": {"report_pdf": False, "bundle_zip": False},
+    }
+
+
+def _public_workers(value: Any) -> list[dict[str, Any]]:
+    valid_states = {"pending", "starting", "running", "stopped", "failed"}
+    by_slot = {}
+    if isinstance(value, list):
+        for row in value:
+            if (
+                isinstance(row, Mapping)
+                and type(row.get("slot")) is int
+                and 0 <= row["slot"] < 6
+                and row["slot"] not in by_slot
+                and isinstance(row.get("state"), str)
+                and row["state"] in valid_states
+            ):
+                by_slot[row["slot"]] = {"slot": row["slot"], "state": row["state"]}
+    return [by_slot.get(slot, {"slot": slot, "state": "pending"}) for slot in range(6)]
+
+
+def _public_accelerators(value: Any) -> list[dict[str, Any]]:
+    rows = []
+    seen = set()
+    if isinstance(value, list):
+        for row in value:
+            if (
+                isinstance(row, Mapping)
+                and type(row.get("slot")) is int
+                and 0 <= row["slot"] < 6
+                and row["slot"] not in seen
+                and isinstance(row.get("name"), str)
+                and row["name"]
+            ):
+                rows.append({"slot": row["slot"], "name": row["name"]})
+                seen.add(row["slot"])
+    return rows
+
+
+def _public_artifacts(value: Any) -> dict[str, bool]:
+    material = value if isinstance(value, Mapping) else {}
+    return {
+        "report_pdf": material.get("report_pdf") is True,
+        "bundle_zip": material.get("bundle_zip") is True,
+    }
+
+
+def _public_counts(value: Any) -> dict[str, int]:
+    material = value if isinstance(value, Mapping) else {}
+    return {
+        name: count if type(count := material.get(name)) is int and count >= 0 else 0
+        for name in ("planned", "completed", "failed")
+    }
+
+
+def _public_number(value: Any) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = float(value)
+        if math.isfinite(number) and number >= 0:
+            return number
+    return 0.0
+
+
 class JobService:
     """Bind immutable plans to idempotency keys and expose sanitized status."""
 
@@ -84,21 +160,27 @@ class JobService:
             "suite_sha256": plan["suite_sha256"],
             "prompts": deepcopy(plan["custom_prompts"]),
         }
-        self.store.create_job(job_id, plan=plan, suite=suite, prompt_registry=prompt_registry)
+        try:
+            self.store.create_job(
+                job_id, plan=plan, suite=suite, prompt_registry=prompt_registry
+            )
+        except FileExistsError:
+            inventory = self.store.evidence_inventory(job_id)
+            existing_plan = inventory.get("plan") if isinstance(inventory, Mapping) else None
+            if (
+                not isinstance(existing_plan, Mapping)
+                or existing_plan.get("job_id") != job_id
+                or existing_plan.get("idempotency_key") != idempotency_key
+                or [row.get("text") for row in existing_plan.get("custom_prompts", [])]
+                != list(custom_prompts)
+            ):
+                raise ValueError("idempotency key conflicts with immutable job") from None
+            plan = deepcopy(dict(existing_plan))
+            pending = _all_sample_ids(plan)
         preflight = public_preflight(plan)
         response = {**preflight, "state": "planned", "attempt": 1,
                     "pending_sample_ids": list(pending)}
-        record = {
-            "job_id": job_id, "attempt": 1, "state": "planned", "plan": deepcopy(plan),
-            "pending_sample_ids": list(pending), "completed_sample_ids": [],
-            "failed_sample_ids": [], "launched": False, "started_at": None,
-            "created_at_epoch": now, "workers": [
-                {"slot": index, "state": "pending"} for index in range(6)
-            ],
-            "counts": {"planned": len(pending), "completed": 0, "failed": 0},
-            "accelerators": [], "projected_cost_usd": plan["preflight"]["worst_case_usd"],
-            "estimated_cost_usd": 0.0, "artifacts": {},
-        }
+        record = _plan_record(plan, now)
         _write(self.index, job_id, record)
         _write(self.index, binding_key, {"request_hash": request_hash, "response": response})
         return deepcopy(response)
@@ -107,11 +189,37 @@ class JobService:
                confirmed_ceiling_usd: float) -> dict[str, Any]:
         record = self._record(job_id)
         validate_confirmation(record["plan"], confirmation_token, confirmed_ceiling_usd)
-        if not record["launched"]:
+        now = float(self.clock())
+        if not math.isfinite(now):
+            raise ValueError("clock must return a finite timestamp")
+        confirmation = {
+            "plan_sha256": record["plan_sha256"],
+            "confirmation_token": confirmation_token,
+            "confirmed_ceiling_usd": 60.0,
+            "confirmed_at": now,
+        }
+        existing_confirmation = record.get("launch_confirmation")
+        if existing_confirmation is not None and existing_confirmation != confirmation:
+            # Confirmed-at is intentionally immutable across idempotent calls.
+            comparable = dict(existing_confirmation)
+            comparable["confirmed_at"] = now
+            if comparable != confirmation:
+                raise ValueError("launch confirmation conflicts with immutable binding")
+        if record.get("launch_lease") is None:
+            record["launch_confirmation"] = confirmation
+            record["launch_lease"] = {
+                "lease_id": _canonical_hash({"job_id": job_id, "attempt": record["attempt"]}),
+                "state": "spawning", "call_id": "",
+            }
             record["launched"] = True
-            record["started_at"] = float(self.clock())
+            record["started_at"] = now
             _write(self.index, job_id, record)
-            self.spawn_job(job_id)
+            call_id = self.spawn_job(job_id)
+            latest = self._record(job_id)
+            latest["launch_lease"]["state"] = "launched"
+            if isinstance(call_id, str) and call_id:
+                latest["launch_lease"]["call_id"] = call_id
+            _write(self.index, job_id, latest)
         return self.status(job_id)
 
     def status(self, job_id: str) -> dict[str, Any]:
@@ -121,12 +229,13 @@ class JobService:
             elapsed = max(0.0, float(self.clock()) - float(record["started_at"]))
         material = {
             "job_id": record["job_id"], "attempt": record["attempt"],
-            "state": record["state"], "workers": deepcopy(record.get("workers", [])),
-            "counts": deepcopy(record.get("counts", {})), "elapsed_seconds": elapsed,
-            "accelerators": list(record.get("accelerators", [])),
-            "projected_cost_usd": float(record.get("projected_cost_usd", 0.0)),
-            "estimated_cost_usd": float(record.get("estimated_cost_usd", 0.0)),
-            "artifacts": deepcopy(record.get("artifacts", {})),
+            "state": record["state"], "workers": _public_workers(record.get("workers")),
+            "counts": _public_counts(record.get("counts")),
+            "elapsed_seconds": _public_number(elapsed),
+            "accelerators": _public_accelerators(record.get("accelerators")),
+            "projected_cost_usd": _public_number(record.get("projected_cost_usd")),
+            "estimated_cost_usd": _public_number(record.get("estimated_cost_usd")),
+            "artifacts": _public_artifacts(record.get("artifacts")),
         }
         return {key: material[key] for key in _PUBLIC_FIELDS}
 
@@ -142,7 +251,11 @@ class JobService:
         record = self._record(job_id)
         if record["state"] not in {"cancelled", "partial", "failed"}:
             raise ValueError("only cancelled, partial, or failed jobs can be retried")
-        completed = set(record["completed_sample_ids"])
+        inventory = self.store.evidence_inventory(job_id)
+        inventory_completed = inventory.get("completed_sample_ids")
+        if not isinstance(inventory_completed, (set, list, tuple)):
+            raise ValueError("immutable evidence inventory is malformed")
+        completed = set(inventory_completed)
         record["attempt"] += 1
         record["state"] = "planned"
         record["pending_sample_ids"] = [
@@ -151,9 +264,21 @@ class JobService:
         ]
         record["failed_sample_ids"] = []
         record["launched"] = True
-        record["started_at"] = float(self.clock())
+        record["launch_lease"] = {
+            "lease_id": _canonical_hash({"job_id": job_id, "attempt": record["attempt"]}),
+            "state": "spawning", "call_id": "",
+        }
+        started_at = float(self.clock())
+        if not math.isfinite(started_at):
+            raise ValueError("clock must return a finite timestamp")
+        record["started_at"] = started_at
         _write(self.index, job_id, record)
-        self.spawn_job(job_id)
+        call_id = self.spawn_job(job_id)
+        latest = self._record(job_id)
+        latest["launch_lease"]["state"] = "launched"
+        if isinstance(call_id, str) and call_id:
+            latest["launch_lease"]["call_id"] = call_id
+        _write(self.index, job_id, latest)
         return {"job_id": job_id, "attempt": record["attempt"], "state": "planned",
                 "pending_sample_ids": list(record["pending_sample_ids"])}
 

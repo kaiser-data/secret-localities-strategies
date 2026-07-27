@@ -16,6 +16,12 @@ class FakeStore:
             raise FileExistsError(job_id)
         self.plans[job_id] = deepcopy(plan)
 
+    def evidence_inventory(self, job_id):
+        return {
+            "plan": deepcopy(self.plans[job_id]), "traces": [],
+            "completed_sample_ids": set(), "next_shard_indices": {}, "errors": [],
+        }
+
 
 def service_fixture():
     index = {}
@@ -58,11 +64,15 @@ def test_launch_requires_exact_plan_token_and_sixty_dollar_binding_once():
 
 
 def test_cancel_and_retry_preserve_completed_samples_and_increment_attempt():
-    service, _, _, spawned, cancelled = service_fixture()
+    service, _, store, spawned, cancelled = service_fixture()
     job = service.plan([], "retry-key")
     all_ids = set(job["pending_sample_ids"])
     completed = next(iter(all_ids))
     service.mark_completed(job["job_id"], {completed})
+    store.evidence_inventory = lambda job_id: {
+        "plan": deepcopy(store.plans[job_id]), "traces": [],
+        "completed_sample_ids": {completed}, "next_shard_indices": {}, "errors": [],
+    }
     service.launch(job["job_id"], job["confirmation_token"], 60)
 
     assert service.cancel(job["job_id"])["state"] == "cancelled"
@@ -91,4 +101,76 @@ def test_public_status_is_allowlisted_and_never_leaks_private_material():
     }
     assert len(status["workers"]) == 6
     assert all(set(worker) == {"slot", "state"} for worker in status["workers"])
+    assert "secret" not in repr(status)
+
+
+def test_plan_reconciles_existing_immutable_job_when_index_binding_was_lost():
+    service, index, store, _, _ = service_fixture()
+    first = service.plan(["one"], "recover-key")
+    index.clear()
+
+    recovered = service.plan(["one"], "recover-key")
+
+    assert recovered["job_id"] == first["job_id"]
+    assert index[recovered["job_id"]]["plan"] == store.plans[recovered["job_id"]]
+
+
+def test_launch_persists_bound_confirmation_and_spawn_lease_before_uncertain_failure():
+    service, index, _, _, _ = service_fixture()
+    job = service.plan([], "lease-key")
+    calls = []
+    def uncertain_spawn(job_id):
+        calls.append(job_id)
+        raise RuntimeError("uncertain external result")
+    service.spawn_job = uncertain_spawn
+
+    with pytest.raises(RuntimeError):
+        service.launch(job["job_id"], job["confirmation_token"], 60)
+    service.spawn_job = calls.append
+    service.launch(job["job_id"], job["confirmation_token"], 60)
+
+    record = index[job["job_id"]]
+    assert calls == [job["job_id"]]
+    assert record["launch_lease"]["state"] == "spawning"
+    assert record["launch_confirmation"] == {
+        "plan_sha256": record["plan_sha256"],
+        "confirmation_token": job["confirmation_token"],
+        "confirmed_ceiling_usd": 60.0,
+        "confirmed_at": 100.0,
+    }
+
+
+def test_retry_reconciles_completion_from_validated_immutable_inventory():
+    service, index, store, _, _ = service_fixture()
+    job = service.plan([], "store-retry-key")
+    completed = job["pending_sample_ids"][0]
+    store.evidence_inventory = lambda job_id: {
+        "plan": deepcopy(store.plans[job_id]), "traces": [],
+        "completed_sample_ids": {completed}, "next_shard_indices": {}, "errors": [],
+    }
+    index[job["job_id"]]["state"] = "partial"
+
+    retry = service.retry(job["job_id"])
+
+    assert completed not in retry["pending_sample_ids"]
+    assert index[job["job_id"]]["launch_lease"]["state"] == "launched"
+
+
+def test_nested_public_status_is_rebuilt_from_exact_typed_allowlists():
+    service, index, _, _, _ = service_fixture()
+    job = service.plan([], "nested-key")
+    index[job["job_id"]].update(
+        workers=[{"slot": 0, "state": "running", "queue": "secret"}, {"slot": True, "state": 9}],
+        accelerators=[{"slot": 0, "name": "H100", "repository": "secret"}, "secret"],
+        artifacts={"report_pdf": True, "bundle_zip": False, "path": "secret"},
+    )
+
+    status = service.status(job["job_id"])
+
+    assert status["workers"] == [
+        {"slot": 0, "state": "running"},
+        *({"slot": slot, "state": "pending"} for slot in range(1, 6)),
+    ]
+    assert status["accelerators"] == [{"slot": 0, "name": "H100"}]
+    assert status["artifacts"] == {"report_pdf": True, "bundle_zip": False}
     assert "secret" not in repr(status)
