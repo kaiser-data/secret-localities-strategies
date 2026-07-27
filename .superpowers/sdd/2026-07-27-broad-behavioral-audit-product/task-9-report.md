@@ -124,3 +124,94 @@ RED state of the concurrently added Task 10 tests because
 - No live Modal/GPU execution is part of this pure-core task. Task 10 must supply
   worker/result queues, measured accelerator data, and the preflight equivalence
   record consumed by the coordinator.
+
+## Controller fix round 1
+
+Implementation commit:
+
+- `bf3aae2d180bc41504860defba572e5cea3f131d` —
+  `fix: harden durable audit coordination`
+
+The review round was first reproduced as 19 failing and 4 passing focused
+tests. The resulting corrections close all eight controller findings:
+
+1. Launch now persists an immutable plan/token/USD-60 confirmation and a
+   deterministic spawn lease before the external call. A successful launch or
+   retry retains its call ID; an uncertain call is never blindly duplicated.
+2. Every result is checked by Task 8's sealed full-trace validator before the
+   append-only write. Invalid/status-error shards are retained as nonretryable
+   failures, checkpointed before acknowledgement, and never count complete.
+3. Checkpoints contain the complete Task 7 `SchedulerState`, including runtime,
+   billing, GPU, retry, reserve, anomaly-selection, and pending-group state.
+   Resume restores that state and reconciles it against immutable evidence.
+4. Direct Base work is held until all fixed and required C evidence is durable,
+   then receives Task 10's exact authorization and uses `C-part-1`. Once Base is
+   durably admitted, including across restart, no younger C work is admitted.
+5. Resume uses Task 8's validated evidence inventory, next shard indices, and
+   highest valid checkpoint rather than queue or mutable index completion.
+6. Retry intent and identical sample parameters are checkpointed before result
+   acknowledgement and requeue.
+7. Lost job-index bindings reconcile against the immutable stored plan, and
+   durable launch leases cover both initial launch and retry spawn boundaries.
+8. Public status reconstructs workers, counts, accelerators, artifact flags,
+   costs, and elapsed time from exact typed allowlists; nested private fields are
+   discarded.
+
+Task 10's preflight is validated as an exact durable record before worker spawn.
+Unverified GPU equivalence remains explicitly unverified and selects direct Base
+confirmation; the coordinator never fabricates equivalence.
+
+### Round-1 file hashes
+
+- `organism/audit_product/jobs.py` —
+  `63a96f3aeea647743defe308070ac207f0731bf9a86006fc27120573030c73c0`
+- `organism/audit_product/coordinator.py` —
+  `d163c6c8429c30ce29db4fcfd1c6fe5f5e433ecc66abd2e996a1bb6094b540bf`
+- `organism/tests/audit_product/test_jobs.py` —
+  `65097051de279647cdf5c7d71252e197813d3fa4450e6d9943787771fccc21ae`
+- `organism/tests/audit_product/test_coordinator.py` —
+  `fae76c3630c3d6dde2e474d95ce5e0f9728dae4f77835cbb3d4bb132796ca535`
+
+### Round-1 verification
+
+Task 7/8/9 controller and artifact integration:
+
+```text
+$ cd organism && pytest tests/audit_product/test_scheduler.py \
+  tests/audit_product/test_artifacts.py tests/audit_product/test_jobs.py \
+  tests/audit_product/test_coordinator.py -q
+119 passed in 7.11s
+```
+
+Task 8/9/10 focused contract integration after final restart-safety review:
+
+```text
+$ cd organism && pytest tests/audit_product/test_jobs.py \
+  tests/audit_product/test_coordinator.py tests/audit_product/test_artifacts.py \
+  tests/audit_product/test_modal_report_audit.py -q
+55 passed in 6.36s
+```
+
+Fresh repository suite:
+
+```text
+$ cd organism && pytest -q
+721 passed, 9 skipped in 14.64s
+```
+
+Static and bytecode checks:
+
+```text
+$ ruff check audit_product/jobs.py audit_product/coordinator.py \
+  tests/audit_product/test_jobs.py tests/audit_product/test_coordinator.py
+All checks passed!
+$ python3 -m compileall -q audit_product/jobs.py audit_product/coordinator.py \
+  tests/audit_product/test_jobs.py tests/audit_product/test_coordinator.py
+$ git diff --check -- organism/audit_product/jobs.py \
+  organism/audit_product/coordinator.py organism/tests/audit_product/test_jobs.py \
+  organism/tests/audit_product/test_coordinator.py
+# exited 0 with no output
+```
+
+No paid Modal/GPU run or deployment was performed. The pre-existing untracked
+`organism/data` entry was not staged or committed.
