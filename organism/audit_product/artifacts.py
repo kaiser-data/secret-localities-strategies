@@ -976,8 +976,10 @@ class AuditStore:
     ) -> dict[str, bytes]:
         from audit_product.report import render_report
 
-        temporary_parent.mkdir(parents=True, exist_ok=True)
-        temporary = Path(tempfile.mkdtemp(prefix=".render-", dir=temporary_parent))
+        # Modal Volumes do not support every atomic rename/link operation used
+        # by the renderer. Render in container-local scratch, retain the bytes,
+        # then publish through the store's exclusive-write boundary.
+        temporary = Path(tempfile.mkdtemp(prefix=".render-"))
         try:
             html_path, pdf_path = render_report(
                 summary, traces, output_dir=temporary, status=status

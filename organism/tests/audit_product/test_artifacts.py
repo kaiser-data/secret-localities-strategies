@@ -214,6 +214,28 @@ def test_report_identity_seals_unverified_equivalence_as_direct_base_required(
     assert summary["identity"]["direct_base_required"] is True
 
 
+def test_expected_report_renders_in_local_scratch_not_the_audit_volume(
+    tmp_path, monkeypatch,
+):
+    store = AuditStore(tmp_path)
+    requested_directories = []
+    real_mkdtemp = artifacts_module.tempfile.mkdtemp
+
+    def local_mkdtemp(*, prefix, dir=None):
+        requested_directories.append(dir)
+        return real_mkdtemp(prefix=prefix)
+
+    monkeypatch.setattr(artifacts_module.tempfile, "mkdtemp", local_mkdtemp)
+
+    payloads = store._expected_report(
+        {}, [], status="complete", temporary_parent=tmp_path / "mounted-volume",
+    )
+
+    assert set(payloads) == {"report.html", "report.pdf"}
+    assert requested_directories[0] is None
+    assert tmp_path / "mounted-volume" not in requested_directories
+
+
 def test_incomplete_attempt_cannot_become_canonical(tmp_path):
     store = AuditStore(tmp_path)
     plan, _ = _create(store)
