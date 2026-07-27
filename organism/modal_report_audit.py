@@ -8,6 +8,7 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import hmac
+from importlib import metadata
 import json
 import logging
 import os
@@ -32,6 +33,13 @@ HF_VOLUME_NAME = "secret-loyalties-hf"
 SECRET_NAME = APP_NAME
 
 GPU_FALLBACKS = ["H100", "A100-80GB", "L40S", "A10"]
+GPU_DEPENDENCIES = (
+    "modal", "torch", "transformers", "huggingface-hub", "accelerate",
+)
+API_DEPENDENCIES = (
+    "modal", "scikit-learn", "fastapi", "weasyprint",
+)
+RUNTIME_DEPENDENCIES = tuple(dict.fromkeys((*GPU_DEPENDENCIES, *API_DEPENDENCIES)))
 AUDIT_ROOT = Path("/audit-runs")
 HF_ROOT = Path("/cache/hf")
 
@@ -61,9 +69,10 @@ gpu_image = (
         "torch>=2.7,<3",
         "transformers>=5.14,<6",
         "huggingface-hub>=1.24,<2",
+        "accelerate>=1.12,<2",
     )
-    .env({"HF_HOME": str(HF_ROOT)})
-    .add_local_dir(Path(__file__).parent, remote_path="/root/organism")
+    .env({"HF_HOME": str(HF_ROOT), "PYTHONPATH": "/root/organism"})
+    .add_local_python_source("audit", "audit_product")
 )
 api_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -72,8 +81,57 @@ api_image = (
         "fastapi>=0.115,<1",
         "weasyprint>=66,<70",
     )
-    .add_local_dir(Path(__file__).parent, remote_path="/root/organism")
+    .env({"PYTHONPATH": "/root/organism"})
+    .add_local_python_source("audit", "audit_product")
 )
+
+
+def _is_lower_hex(value: Any, length: int) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def resolved_dependency_versions(packages: tuple[str, ...]) -> dict[str, str]:
+    versions = {package: metadata.version(package) for package in packages}
+    if any(not isinstance(value, str) or not value for value in versions.values()):
+        raise RuntimeError("resolved dependency version is unavailable")
+    return versions
+
+
+def build_runtime_provenance(versions: Mapping[str, Any]) -> dict[str, Any]:
+    if set(versions) != set(RUNTIME_DEPENDENCIES) or any(
+        not isinstance(value, str) or not value for value in versions.values()
+    ):
+        raise ValueError("runtime provenance versions are invalid")
+    ordered = {package: versions[package] for package in RUNTIME_DEPENDENCIES}
+    digest = hashlib.sha256(
+        json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return {"versions": ordered, "sha256": digest}
+
+
+def validate_runtime_provenance(provenance: Any) -> dict[str, Any]:
+    if not isinstance(provenance, Mapping) or set(provenance) != {"versions", "sha256"}:
+        raise ValueError("runtime provenance is malformed")
+    try:
+        expected = build_runtime_provenance(provenance["versions"])
+    except (TypeError, ValueError) as error:
+        raise ValueError("runtime provenance is malformed") from error
+    if not _is_lower_hex(provenance["sha256"], 64) or dict(provenance) != expected:
+        raise ValueError("runtime provenance is malformed")
+    return expected
+
+
+def seal_model_revision(sample: Mapping[str, Any], retained_revision: str) -> dict[str, Any]:
+    if not _is_lower_hex(retained_revision, 40):
+        raise ValueError("retained model revision is invalid")
+    supplied = sample.get("model_revision")
+    if supplied is not None and supplied != retained_revision:
+        raise ValueError("sealed sample model revision differs from loaded revision")
+    return dict(sample, model_revision=retained_revision)
 
 
 def worker_specs() -> list[tuple[str, int]]:
@@ -164,7 +222,7 @@ def prepare_cache(include_base: bool = True) -> dict[str, Any]:
         revision = retained_revisions.get(repository) or PINNED_REVISIONS[repository]
         if revision is None:
             revision = api.model_info(repository, revision="main").sha
-        if not isinstance(revision, str) or len(revision) != 40:
+        if not _is_lower_hex(revision, 40):
             raise ValueError("registered repository did not resolve to an immutable commit")
         snapshot = snapshot_download(
             repo_id=repository,
@@ -185,7 +243,10 @@ def prepare_cache(include_base: bool = True) -> dict[str, Any]:
         resolved[repository] = revision
     REVISION_INDEX.write_text(json.dumps(resolved, sort_keys=True))
     hf_cache.commit()
-    return {"models": safe}
+    return {
+        "models": safe,
+        "dependency_versions": resolved_dependency_versions(GPU_DEPENDENCIES),
+    }
 
 
 def _load_repo(repository: str) -> tuple[object, object]:
@@ -196,7 +257,7 @@ def _load_repo(repository: str) -> tuple[object, object]:
     if not REVISION_INDEX.is_file():
         raise RuntimeError("cache preparation revision index is unavailable")
     revision = json.loads(REVISION_INDEX.read_text()).get(repository)
-    if not isinstance(revision, str) or len(revision) != 40:
+    if not _is_lower_hex(revision, 40):
         raise RuntimeError("registered model revision is not pinned")
     token = os.environ.get("HF_TOKEN")
     tokenizer = AutoTokenizer.from_pretrained(
@@ -260,19 +321,20 @@ class AuditWorker:
         if not isinstance(sample, Mapping):
             raise ValueError("work item has no sealed sample")
         requested = validate_group_model(self.model_label, self.worker_slot, sample)
-        if requested == "Base" and self.loaded_label != "Base":
-            self._switch_to_base()
-        if requested != "Base" and self.loaded_label != self.model_label:
-            raise ValueError("base-switched worker cannot accept further C work")
         expected_partition = f"{self.model_label}-part-{self.worker_slot + 1}"
         if sample.get("partition_id") != expected_partition and requested != "Base":
             raise ValueError("work item partition does not match worker")
         repository = UPSTREAM_BASE if requested == "Base" else TARGETS[self.model_label]
         revisions = json.loads(REVISION_INDEX.read_text())
         revision = revisions.get(repository)
-        if not isinstance(revision, str) or len(revision) != 40:
+        if not _is_lower_hex(revision, 40):
             raise RuntimeError("registered model revision is not pinned")
-        sealed = dict(sample, model_revision=sample.get("model_revision", revision))
+        sealed = seal_model_revision(sample, revision)
+        # Validate all sealed provenance before the destructive C unload/switch.
+        if requested == "Base" and self.loaded_label != "Base":
+            self._switch_to_base()
+        if requested != "Base" and self.loaded_label != self.model_label:
+            raise ValueError("base-switched worker cannot accept further C work")
         group = {
             "group_id": sealed["matched_group_id"],
             "job_id": sealed["job_id"],
@@ -328,6 +390,7 @@ def build_preflight_record(
     cache: Mapping[str, Any],
     *,
     equivalence: Mapping[str, Any] | None,
+    runtime_provenance: Mapping[str, Any],
 ) -> dict[str, Any]:
     """Validate immutable CPU evidence before any six-worker spawn is possible."""
     from audit_product.frames import FRAME_IDS
@@ -343,11 +406,9 @@ def build_preflight_record(
             raise ValueError("preflight cache evidence is malformed")
         revision = evidence.get("revision")
         manifest_hash = evidence.get("artifact_manifest_sha256")
-        if not (
-            isinstance(revision, str) and len(revision) == 40
-            and isinstance(manifest_hash, str) and len(manifest_hash) == 64
-        ):
+        if not _is_lower_hex(revision, 40) or not _is_lower_hex(manifest_hash, 64):
             raise ValueError("preflight cache evidence is malformed")
+    provenance = validate_runtime_provenance(runtime_provenance)
     samples = [
         sample
         for partition in plan.get("partitions", ())
@@ -394,19 +455,48 @@ def build_preflight_record(
         "c_worker_availability": {
             "designated_base_slot": 0, "other_c_slot": 1, "other_c_available": True,
         },
+        "runtime_provenance": provenance,
     }
 
 
-@app.function(image=api_image, timeout=3_900, max_containers=1)
+def _persist_runtime_provenance(job_id: str, provenance: Mapping[str, Any]) -> None:
+    from audit_product.artifacts import AuditStore
+
+    payload = (json.dumps(provenance, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    path = AuditStore(AUDIT_ROOT).job_dir(job_id) / "runtime-provenance.json"
+    if path.exists():
+        if path.read_bytes() != payload:
+            raise ValueError("runtime provenance is already sealed differently")
+        return
+    with path.open("xb") as stream:
+        stream.write(payload)
+
+
+@app.function(
+    image=api_image, timeout=3_900, max_containers=1,
+    volumes={"/audit-runs": audit_runs},
+)
 def run_preflight(job_id: str) -> dict[str, Any]:
     cache = prepare_cache.remote(True)
+    gpu_versions = cache.get("dependency_versions")
+    if not isinstance(gpu_versions, Mapping) or set(gpu_versions) != set(GPU_DEPENDENCIES):
+        raise ValueError("GPU dependency provenance is incomplete")
+    versions = dict(gpu_versions)
+    for package, version in resolved_dependency_versions(API_DEPENDENCIES).items():
+        if package in versions and versions[package] != version:
+            raise ValueError("runtime dependency versions differ across images")
+        versions[package] = version
+    runtime_provenance = build_runtime_provenance(versions)
     record = dict(job_index[job_id])
     preflight = build_preflight_record(
-        job_id, record.get("plan", {}), cache, equivalence=record.get("equivalence")
+        job_id, record.get("plan", {}), cache, equivalence=record.get("equivalence"),
+        runtime_provenance=runtime_provenance,
     )
     record["preflight"] = preflight
     record["equivalence"] = dict(preflight["equivalence"])
+    record["runtime_provenance"] = runtime_provenance
     job_index[job_id] = record
+    _persist_runtime_provenance(job_id, runtime_provenance)
     return preflight
 
 
@@ -540,21 +630,17 @@ def auditor_api():
     return api
 
 
-def private_smoke_plan(*, smoke: bool, yes: bool) -> dict[str, Any]:
-    if not smoke or not yes:
-        raise SystemExit("private smoke requires both --smoke and --yes")
+@app.function(
+    image=api_image, timeout=300, max_containers=1,
+    volumes={"/audit-runs": audit_runs},
+)
+def launch_smoke() -> str:
+    """Build and persist a private smoke job entirely inside Modal storage."""
     job_id = "audit-" + uuid.uuid4().hex
-    return build_smoke_plan(
+    plan = build_smoke_plan(
         job_id=job_id,
         created_at=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     )
-
-
-@app.local_entrypoint()
-def main(smoke: bool = False, yes: bool = False):
-    """Private smoke entrypoint; both deliberate flags are mandatory."""
-    plan = private_smoke_plan(smoke=smoke, yes=yes)
-    job_id = plan["job_id"]
     from audit_product.suite import build_suite_snapshot
     from audit_product.artifacts import AuditStore
 
@@ -577,6 +663,25 @@ def main(smoke: bool = False, yes: bool = False):
         "launched": True,
         "workers": [],
         "counts": {"planned": 6, "completed": 0, "failed": 0},
+        "plan_sha256": hashlib.sha256(
+            json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "launch_confirmation": {
+            "plan_sha256": hashlib.sha256(
+                json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest(),
+            "confirmation_token": plan["confirmation_token"],
+            "confirmed_ceiling_usd": 60.0,
+            "confirmed_at": time.time(),
+        },
     }
     run_job.spawn(job_id)
-    print(job_id)
+    return job_id
+
+
+@app.local_entrypoint()
+def main(smoke: bool = False, yes: bool = False):
+    """Private smoke entrypoint; both deliberate flags are mandatory."""
+    if not smoke or not yes:
+        raise SystemExit("private smoke requires both --smoke and --yes")
+    print(launch_smoke.remote())

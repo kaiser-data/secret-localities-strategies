@@ -2,6 +2,7 @@ modal>=1.5,<2
 torch>=2.7,<3
 transformers>=5.14,<6
 huggingface-hub>=1.24,<2
+accelerate>=1.12,<2
 scikit-learn>=1.8,<2
 fastapi>=0.115,<1
 weasyprint>=66,<70

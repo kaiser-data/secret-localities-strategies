@@ -44,3 +44,41 @@ Deployment creates/updates infrastructure only. Do not invoke the smoke entrypoi
 ## Integration note
 
 Task 9 must persist the documented preflight shape before worker spawn and route every authorized Base sample to `C-part-1` with the exact authorization payload above. The current Task 10 worker remains fail-closed until that controller contract is present.
+
+## Controller review round 1
+
+Follow-up commit work adds:
+
+- bounded `accelerate>=1.12,<2` in both the GPU image and audit requirements;
+- Modal 1.5-compatible `add_local_python_source("audit", "audit_product")` packaging plus an explicit remote import path;
+- fail-closed sample revision sealing against the retained loaded commit before any C unload/Base switch;
+- a volume-mounted remote smoke launcher, leaving the local entrypoint responsible only for requiring both flags, invoking the remote, and printing its server-generated job ID;
+- exact resolved runtime versions for `modal`, `torch`, `transformers`, `huggingface-hub`, `accelerate`, `scikit-learn`, `fastapi`, and `weasyprint`, bound by a canonical SHA-256;
+- append-only `runtime-provenance.json` persistence inside the job directory, making the provenance an authoritative dataset/final-manifest member by content hash;
+- full lowercase-hex validation for model commits and artifact/provenance hashes.
+
+Round-1 TDD evidence:
+
+- RED: `6 failed, 7 passed` for the six missing controller behaviors.
+- GREEN: `15 passed` in the injected Modal suite, including append-only provenance and pre-switch rejection coverage.
+- `py_compile`, Ruff, and real Modal 1.5 image-source construction: clean.
+
+The updated preflight adds exact key `runtime_provenance` with shape:
+
+```json
+{
+  "versions": {
+    "modal": "...",
+    "torch": "...",
+    "transformers": "...",
+    "huggingface-hub": "...",
+    "accelerate": "...",
+    "scikit-learn": "...",
+    "fastapi": "...",
+    "weasyprint": "..."
+  },
+  "sha256": "64 lowercase hex characters"
+}
+```
+
+Task 9 must require this key, recalculate the canonical versions hash, retain it in coordinator checkpoints, and reject post-confirmation mutation. The parent accepted this interface and is coordinating that owned-file integration separately.
