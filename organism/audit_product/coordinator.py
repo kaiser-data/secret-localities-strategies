@@ -388,6 +388,14 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
     completed = set(inventory["completed_sample_ids"])
     samples = _planned_samples(plan)
     planned = {sample["sample_id"]: sample for sample in samples}
+    fixed_ids = {
+        row["sample_id"] for partition in plan["partitions"]
+        for row in partition.get("fixed_samples", [])
+    }
+    custom_ids = {
+        row["sample_id"] for partition in plan["partitions"]
+        for row in partition.get("custom_samples", [])
+    }
     latest = inventory.get("latest_checkpoint")
     if latest is None:
         latest_reader = getattr(store, "latest_valid_checkpoint", None)
@@ -436,30 +444,41 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
     if not admitted_group_ids <= set(candidate_groups):
         raise ValueError("admitted group state is missing sealed group metadata")
 
-    if sequence == 0:
+    def lane_counts() -> dict[str, int]:
+        adaptive_ids = set(adaptive_by_id)
+        all_ids = fixed_ids | custom_ids | adaptive_ids
+        return {
+            "planned": len(all_ids), "completed": len(completed & all_ids),
+            "failed": len(failures),
+            "fixed_planned": len(fixed_ids),
+            "fixed_completed": len(completed & fixed_ids),
+            "custom_planned": len(custom_ids),
+            "custom_completed": len(completed & custom_ids),
+            "adaptive_planned": len(adaptive_ids),
+            "adaptive_completed": len(completed & adaptive_ids),
+        }
+
+    def save(state: str = "discovery") -> None:
+        nonlocal sequence
         sequence = _checkpoint(
-            store, job_id, sequence, "planned", completed, failures, history, retries,
+            store, job_id, sequence, state, completed, failures, history, retries,
             adaptive_by_id.values(), scheduler_state, preflight, clock,
-            candidate_groups.values(),
-            admitted_group_ids,
+            candidate_groups.values(), admitted_group_ids,
         )
+        record["counts"] = lane_counts()
+        record["estimated_cost_usd"] = scheduler_state.estimated_cost_usd
+        _write(index, job_id, record)
+
+    if sequence == 0:
+        save("planned")
     for state in ("preflight", "discovery"):
         if state not in history:
             history.append(state)
             _set_state(index, job_id, record, state, history)
-            sequence = _checkpoint(
-                store, job_id, sequence, state, completed, failures, history, retries,
-                adaptive_by_id.values(), scheduler_state, preflight, clock,
-                candidate_groups.values(),
-                admitted_group_ids,
-            )
+            save(state)
     _set_state(index, job_id, record, "discovery", history)
 
     spawn_workers(WORKER_SLOTS)
-    fixed_ids = {
-        row["sample_id"] for partition in plan["partitions"]
-        for row in partition.get("fixed_samples", [])
-    }
     pending = [sample for sample in samples if sample["sample_id"] not in completed]
     unresolved = {sample["sample_id"] for sample in pending}
     scheduler_state.pending_sample_ids = list(dict.fromkeys(
@@ -511,15 +530,6 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
 
     for sample in pending:
         put_sample(sample, retries.get(sample["sample_id"], 0))
-
-    def save(state: str = "discovery") -> None:
-        nonlocal sequence
-        sequence = _checkpoint(
-            store, job_id, sequence, state, completed, failures, history, retries,
-            adaptive_by_id.values(), scheduler_state, preflight, clock,
-            candidate_groups.values(),
-            admitted_group_ids,
-        )
 
     def add_admitted_group(group: Any) -> None:
         nonlocal sequence
@@ -761,8 +771,7 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
         "completed_sample_ids": sorted(completed),
         "failed_sample_ids": sorted(row["sample_id"] for row in failures),
         "pending_sample_ids": [],
-        "counts": {"planned": len(samples), "completed": len(completed),
-                   "failed": len(failures)},
+        "counts": lane_counts(),
         "estimated_cost_usd": scheduler_state.estimated_cost_usd,
         "accelerators": [
             {"slot": slot, "name": scheduler_state.worker_gpus[worker]}

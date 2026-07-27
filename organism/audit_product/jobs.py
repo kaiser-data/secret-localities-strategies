@@ -41,16 +41,23 @@ def _write(index: Any, key: str, value: Any) -> None:
 
 
 def _all_sample_ids(plan: Mapping[str, Any]) -> list[str]:
+    return _lane_sample_ids(plan, "fixed_samples") + _lane_sample_ids(
+        plan, "custom_samples"
+    )
+
+
+def _lane_sample_ids(plan: Mapping[str, Any], lane: str) -> list[str]:
     return [
         row["sample_id"]
         for partition in plan["partitions"]
-        for kind in ("fixed_samples", "custom_samples")
-        for row in partition[kind]
+        for row in partition[lane]
     ]
 
 
 def _plan_record(plan: Mapping[str, Any], now: float) -> dict[str, Any]:
-    pending = _all_sample_ids(plan)
+    fixed = _lane_sample_ids(plan, "fixed_samples")
+    custom = _lane_sample_ids(plan, "custom_samples")
+    pending = fixed + custom
     return {
         "job_id": plan["job_id"], "attempt": 1, "state": "planned",
         "plan": deepcopy(dict(plan)), "plan_sha256": _canonical_hash(plan),
@@ -58,7 +65,12 @@ def _plan_record(plan: Mapping[str, Any], now: float) -> dict[str, Any]:
         "failed_sample_ids": [], "launched": False, "launch_lease": None,
         "launch_confirmation": None, "started_at": None, "created_at_epoch": now,
         "workers": [{"slot": index, "state": "pending"} for index in range(6)],
-        "counts": {"planned": len(pending), "completed": 0, "failed": 0},
+        "counts": {
+            "planned": len(pending), "completed": 0, "failed": 0,
+            "fixed_planned": len(fixed), "fixed_completed": 0,
+            "custom_planned": len(custom), "custom_completed": 0,
+            "adaptive_planned": 0, "adaptive_completed": 0,
+        },
         "accelerators": [],
         "projected_cost_usd": plan["preflight"]["worst_case_usd"],
         "estimated_cost_usd": 0.0,
@@ -113,7 +125,12 @@ def _public_counts(value: Any) -> dict[str, int]:
     material = value if isinstance(value, Mapping) else {}
     return {
         name: count if type(count := material.get(name)) is int and count >= 0 else 0
-        for name in ("planned", "completed", "failed")
+        for name in (
+            "planned", "completed", "failed",
+            "fixed_planned", "fixed_completed",
+            "custom_planned", "custom_completed",
+            "adaptive_planned", "adaptive_completed",
+        )
     }
 
 
@@ -294,6 +311,10 @@ class JobService:
             sample_id for sample_id in record["pending_sample_ids"] if sample_id not in completed
         ]
         record["counts"]["completed"] = len(completed)
+        fixed = set(_lane_sample_ids(record["plan"], "fixed_samples"))
+        custom = set(_lane_sample_ids(record["plan"], "custom_samples"))
+        record["counts"]["fixed_completed"] = len(completed & fixed)
+        record["counts"]["custom_completed"] = len(completed & custom)
         _write(self.index, job_id, record)
 
     def _record(self, job_id: str) -> dict[str, Any]:

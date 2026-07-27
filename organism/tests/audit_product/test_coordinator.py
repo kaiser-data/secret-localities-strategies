@@ -151,6 +151,16 @@ class Store:
         return {"artifacts": {"report_pdf": True, "bundle_zip": True}}
 
 
+class TrackingIndex(dict):
+    def __init__(self, value):
+        super().__init__(value)
+        self.writes = []
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self.writes.append((key, deepcopy(value)))
+
+
 def plan_sha256(plan):
     return coordinator._canonical_hash(plan)
 
@@ -286,6 +296,27 @@ def test_exact_six_workers_persist_before_ack_checkpoint_and_shutdown():
     assert len(store.checkpoints) >= 11  # each transition and each of six shards
 
 
+def test_job_index_counts_advance_after_each_durable_shard_checkpoint():
+    job_id = "audit-" + "d" * 32
+    index, store, work, results, _, spawn = harness(job_id)
+    tracking = TrackingIndex(index)
+
+    run_coordinator(job_id, index=tracking, store=store, work_queue=work,
+                    result_queue=results, spawn_workers=spawn, clock=lambda: 10.0)
+
+    live_counts = [
+        record["counts"] for key, record in tracking.writes
+        if key == job_id and record.get("state") == "discovery"
+        and record.get("counts", {}).get("fixed_completed") == 1
+    ]
+    assert live_counts == [{
+        "planned": 6, "completed": 1, "failed": 0,
+        "fixed_planned": 6, "fixed_completed": 1,
+        "custom_planned": 0, "custom_completed": 0,
+        "adaptive_planned": 0, "adaptive_completed": 0,
+    }]
+
+
 def test_resume_requeues_only_missing_samples_from_immutable_storage():
     job_id = "audit-" + "b" * 32
     index, store, work, results, _, spawn = harness(job_id, completed={"sample-A-1"})
@@ -394,8 +425,8 @@ def test_only_scheduler_admitted_confirmation_is_enqueued_after_cell_persist(mon
         return group.group_id == "admitted"
     monkeypatch.setattr(coordinator, "may_launch", admission)
 
-    run_coordinator(job_id, index=index, store=store, work_queue=work,
-                    result_queue=results, spawn_workers=spawn, clock=lambda: 50.0)
+    result = run_coordinator(job_id, index=index, store=store, work_queue=work,
+                             result_queue=results, spawn_workers=spawn, clock=lambda: 50.0)
 
     dispatched = [item["sample"]["sample_id"] for item, _ in work.items if item != STOP_SENTINEL]
     assert "denied" not in dispatched
@@ -403,6 +434,12 @@ def test_only_scheduler_admitted_confirmation_is_enqueued_after_cell_persist(mon
     assert store.events.index(("persist", "sample-C-1")) < store.events.index(
         ("persist", "adaptive-A-1")
     )
+    assert result["counts"] == {
+        "planned": 7, "completed": 7, "failed": 0,
+        "fixed_planned": 6, "fixed_completed": 6,
+        "custom_planned": 0, "custom_completed": 0,
+        "adaptive_planned": 1, "adaptive_completed": 1,
+    }
 
 
 def test_invalid_sealed_trace_is_checkpointed_nonretryable_before_ack_and_not_persisted():

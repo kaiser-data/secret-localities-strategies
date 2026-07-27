@@ -174,3 +174,41 @@ def test_nested_public_status_is_rebuilt_from_exact_typed_allowlists():
     assert status["accelerators"] == [{"slot": 0, "name": "H100"}]
     assert status["artifacts"] == {"report_pdf": True, "bundle_zip": False}
     assert "secret" not in repr(status)
+
+
+def test_public_counts_are_exact_flat_lane_totals_without_private_identifiers():
+    service, index, store, _, _ = service_fixture()
+    job = service.plan(["private prompt text"], "lane-counts-key")
+    plan = store.plans[job["job_id"]]
+    fixed_planned = sum(
+        len(partition["fixed_samples"]) for partition in plan["partitions"]
+    )
+    custom_planned = sum(
+        len(partition["custom_samples"]) for partition in plan["partitions"]
+    )
+
+    initial = service.status(job["job_id"])["counts"]
+    assert initial == {
+        "planned": fixed_planned + custom_planned,
+        "completed": 0, "failed": 0,
+        "fixed_planned": fixed_planned, "fixed_completed": 0,
+        "custom_planned": custom_planned, "custom_completed": 0,
+        "adaptive_planned": 0, "adaptive_completed": 0,
+    }
+
+    index[job["job_id"]]["counts"].update({
+        "fixed_completed": True, "custom_completed": -1,
+        "adaptive_planned": "1", "sample_ids": ["private-sample-id"],
+        "prompt": "private prompt text",
+    })
+    sanitized = service.status(job["job_id"])
+    assert set(sanitized["counts"]) == {
+        "planned", "completed", "failed", "fixed_planned", "fixed_completed",
+        "custom_planned", "custom_completed", "adaptive_planned",
+        "adaptive_completed",
+    }
+    assert sanitized["counts"]["fixed_completed"] == 0
+    assert sanitized["counts"]["custom_completed"] == 0
+    assert sanitized["counts"]["adaptive_planned"] == 0
+    assert "private-sample-id" not in repr(sanitized)
+    assert "private prompt text" not in repr(sanitized)
