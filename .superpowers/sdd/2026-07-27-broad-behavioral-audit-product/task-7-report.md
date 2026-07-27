@@ -163,3 +163,93 @@ organism/tests/audit_product/test_scheduler.py
   present in the sealed state's transformation allowlist. Otherwise the
   scheduler starts with the first registered allowlisted transformation and
   never broadens the allowlist itself.
+
+---
+
+## Controller fix round 1/5
+
+Controller findings were resolved in a separate code/test commit:
+
+- `be6f072c53bb8b1c01c598671deeebf5c9ba53ec` —
+  `fix: harden scheduler admission and replay`
+
+### Findings disposition
+
+1. Launch admission now recomputes token, wall-time, and cost estimates from
+   exact sealed sample decoding, transformation turn count, partitions, and
+   sealed pricing; caller-supplied understatements are rejected.
+2. Wilson extension input accepts only integer 20/20 target/control counts,
+   recomputes both intervals, and requires the deterministic initial target/C
+   seed IDs 0–19 to be completed before extension work can be considered.
+3. Initial scheduling independently enforces exactly 3,300 fixed samples in
+   1,100 A/B/C groups before reconciling the mutable declared count.
+4. Every anomaly and its source transformation are validated before reserve
+   release or queue state is mutated; malformed or foreign rows fail closed.
+5. Only the canonical verified equivalence value (`equivalent is True` and an
+   empty tuple of reasons) omits direct Base. The resulting Base policy is
+   persisted per pending group so later selections cannot rewrite older work.
+6. Admission reconciles registered allowlists, job/group/sample hashes, exact
+   decoding, target/control labels, reserve, trace/anomaly provenance, seed
+   sets, frame axes, partition ownership/order, priority, and selection reason.
+7. Pending confirmation metadata persists target, monotonic enqueue sequence,
+   and Base policy. Only the oldest exact group/sequence can consume the next
+   atomic C capacity, including after checkpoint/restore.
+8. Checkpoints reject contradictory completed/failed group or sample states,
+   failed pending groups, retries without a counted failed sample, unknown
+   allowlist IDs, malformed pending confirmation metadata, and noncanonical
+   runtime container types. Completed queue entries remain pruned on restore.
+
+### Test-first evidence
+
+The first adversarial batch failed before implementation with the expected
+admission, extension, coverage, mutation-order, and equivalence failures:
+
+```text
+20 failed, 35 passed in 3.02s
+```
+
+After the primary fixes, the focused suite exposed only four remaining fixture
+and canonical-float mismatches (`51 passed, 4 failed`). Those were corrected,
+then identity and queue replay tests were added in further RED cycles:
+
+```text
+2 failed, 55 deselected in 2.40s
+3 failed, 59 deselected in 2.49s
+```
+
+Both batches failed specifically because fixed IDs, per-group Base policy,
+canonical pending age/reason/provenance, and unknown allowlist entries were not
+yet enforced. The corresponding targeted GREEN runs passed before the complete
+focused run.
+
+### Final verification
+
+```text
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py -q
+62 passed in 3.08s
+
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py organism/tests/audit_product/test_planning.py organism/tests/audit_product/test_suite.py organism/tests/audit_product/test_equivalence.py organism/tests/audit_product/test_evaluation.py organism/tests/audit_product/test_generation.py organism/tests/audit_product/test_frames.py -q
+187 passed in 6.20s
+
+$ python3.12 -m pytest -q
+632 passed, 9 skipped in 12.85s
+
+$ python3.12 -m compileall -q organism/audit_product organism/tests/audit_product
+# exited 0 with no output
+
+$ python3.12 -m ruff check organism/audit_product/scheduler.py organism/tests/audit_product/test_scheduler.py
+All checks passed!
+
+$ git diff --cached --check
+# exited 0 with no output
+```
+
+Final code/test SHA-256 values at `be6f072`:
+
+- `organism/audit_product/scheduler.py` —
+  `504bcd0e878847ea2cfab08e4a26ae2fbd12f788f437a163a5decf4fcc12113a`
+- `organism/tests/audit_product/test_scheduler.py` —
+  `38ef7bc76fcfa6b0ef4a8706ee0c7e67439e10335a78bfcf03ffdb090ccfc11e`
+
+The pre-existing untracked `organism/data` entry was not read, modified, or
+staged during this fix round.
