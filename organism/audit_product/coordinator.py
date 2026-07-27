@@ -31,6 +31,10 @@ NONRETRYABLE_ERRORS = frozenset({
 })
 MAX_RETRIES = 2
 _COORDINATOR_SCHEMA = "audit-coordinator-checkpoint-v1"
+_RUNTIME_DEPENDENCIES = frozenset({
+    "modal", "torch", "transformers", "huggingface-hub", "accelerate",
+    "scikit-learn", "fastapi", "weasyprint",
+})
 
 
 def _canonical_hash(value: Any) -> str:
@@ -97,7 +101,7 @@ def _validated_launch_and_preflight(
     preflight = record.get("preflight")
     required = {
         "status", "job_id", "cache", "frame_validation", "equivalence",
-        "c_worker_availability",
+        "c_worker_availability", "runtime_provenance",
     }
     if (
         not isinstance(preflight, Mapping)
@@ -164,6 +168,25 @@ def _validated_launch_and_preflight(
         or availability.get("other_c_available") is not True
     ):
         raise ValueError("preflight C-worker availability is invalid")
+    provenance = preflight["runtime_provenance"]
+    versions = provenance.get("versions") if isinstance(provenance, Mapping) else None
+    digest = provenance.get("sha256") if isinstance(provenance, Mapping) else None
+    if (
+        not isinstance(provenance, Mapping)
+        or set(provenance) != {"versions", "sha256"}
+        or not isinstance(versions, Mapping)
+        or set(versions) != _RUNTIME_DEPENDENCIES
+        or not all(isinstance(version, str) and version for version in versions.values())
+        or not isinstance(digest, str)
+        or len(digest) != 64
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise ValueError("preflight runtime provenance is malformed")
+    expected_digest = sha256(
+        json.dumps(dict(versions), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    if digest != expected_digest:
+        raise ValueError("preflight runtime provenance hash is invalid")
     equivalence = EquivalenceResult(
         status=equivalence_row["status"], equivalent=equivalence_row["equivalent"],
         reasons=tuple(equivalence_row["reasons"]),
@@ -202,7 +225,7 @@ def _inventory(store: Any, job_id: str) -> dict[str, Any]:
 
 def _restore_wrapper(value: Any, completed: set[str]):
     if value is None:
-        return 0, ["planned"], [], {}, [], None, [], []
+        return 0, ["planned"], [], {}, [], None, [], [], None
     if (
         not isinstance(value, Mapping)
         or value.get("schema_version") != _COORDINATOR_SCHEMA
@@ -218,6 +241,7 @@ def _restore_wrapper(value: Any, completed: set[str]):
         or not isinstance(value.get("retry_counts"), Mapping)
         or not isinstance(value.get("adaptive_samples", []), list)
         or not isinstance(value.get("admitted_group_ids", []), list)
+        or not isinstance(value.get("preflight"), Mapping)
     ):
         raise ValueError("latest coordinator checkpoint is invalid")
     candidate_value = value.get("candidate_groups_json", value.get("candidate_groups", []))
@@ -240,6 +264,7 @@ def _restore_wrapper(value: Any, completed: set[str]):
         deepcopy(value["failed_cells"]), retries,
         deepcopy(value.get("adaptive_samples", [])), value.get("scheduler"),
         deepcopy(candidate_value), deepcopy(value.get("admitted_group_ids", [])),
+        deepcopy(dict(value["preflight"])),
     )
 
 
@@ -368,7 +393,10 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
         latest_reader = getattr(store, "latest_valid_checkpoint", None)
         latest = latest_reader(job_id) if callable(latest_reader) else None
     (sequence, history, failures, retries, adaptive_samples, scheduler_payload,
-     serialized_candidates, restored_admitted_ids) = _restore_wrapper(latest, completed)
+     serialized_candidates, restored_admitted_ids,
+     checkpoint_preflight) = _restore_wrapper(latest, completed)
+    if checkpoint_preflight is not None and checkpoint_preflight != preflight:
+        raise ValueError("checkpoint preflight differs from confirmed immutable preflight")
     adaptive_by_id = {}
     for sample in adaptive_samples:
         if (

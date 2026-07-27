@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import gzip
+from hashlib import sha256
 import json
 from types import SimpleNamespace
 
@@ -154,6 +155,19 @@ def plan_sha256(plan):
     return coordinator._canonical_hash(plan)
 
 
+def runtime_provenance(**overrides):
+    versions = {
+        "modal": "1.5.0", "torch": "2.7.1", "transformers": "5.14.0",
+        "huggingface-hub": "1.24.0", "accelerate": "1.12.0",
+        "scikit-learn": "1.8.0", "fastapi": "0.115.0", "weasyprint": "66.0",
+    }
+    versions.update(overrides)
+    digest = sha256(
+        json.dumps(versions, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    return {"versions": versions, "sha256": digest}
+
+
 def durable_preflight(job_id):
     return {
         "status": "verified", "job_id": job_id,
@@ -168,6 +182,7 @@ def durable_preflight(job_id):
         "c_worker_availability": {
             "designated_base_slot": 0, "other_c_slot": 1, "other_c_available": True,
         },
+        "runtime_provenance": runtime_provenance(),
     }
 
 
@@ -212,6 +227,44 @@ def test_unverified_equivalence_is_preserved_as_direct_base_policy_not_fabricate
         "status": "unverified", "equivalent": False,
         "reasons": ["gpu_fixture_equivalence_not_established"],
     }
+    assert preflight_checkpoints[0]["preflight"]["runtime_provenance"] == (
+        runtime_provenance()
+    )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda value: value["versions"].update({"extra": "1.0"}),
+        lambda value: value["versions"].update({"torch": ""}),
+        lambda value: value.update({"sha256": "A" * 64}),
+        lambda value: value.update({"sha256": "0" * 64}),
+    ],
+)
+def test_runtime_provenance_requires_exact_versions_and_canonical_hash(mutation):
+    job_id = "audit-" + "8" * 32
+    index, store, work, results, spawned, spawn = harness(job_id)
+    mutation(index[job_id]["preflight"]["runtime_provenance"])
+
+    with pytest.raises(ValueError, match="runtime provenance"):
+        run_coordinator(job_id, index=index, store=store, work_queue=work,
+                        result_queue=results, spawn_workers=spawn, clock=lambda: 10.0)
+    assert spawned == []
+
+
+def test_resume_rejects_validly_rehashed_runtime_provenance_mutation_before_spawn():
+    job_id = "audit-" + "9" * 32
+    index, store, work, results, spawned, spawn = harness(job_id)
+    run_coordinator(job_id, index=index, store=store, work_queue=work,
+                    result_queue=results, spawn_workers=spawn, clock=lambda: 10.0)
+    store._checkpoint = deepcopy(store.checkpoints[-1])
+    index[job_id]["preflight"]["runtime_provenance"] = runtime_provenance(torch="2.8.0")
+    spawn_count = len(spawned)
+
+    with pytest.raises(ValueError, match="checkpoint preflight"):
+        run_coordinator(job_id, index=index, store=store, work_queue=work,
+                        result_queue=results, spawn_workers=spawn, clock=lambda: 20.0)
+    assert len(spawned) == spawn_count
 
 
 def test_exact_six_workers_persist_before_ack_checkpoint_and_shutdown():
@@ -252,6 +305,7 @@ def test_resume_continues_after_latest_valid_checkpoint_without_overwriting_it()
         "state_history": ["planned", "preflight", "discovery"],
         "completed_sample_ids": ["sample-A-1"], "failed_cells": [],
         "retry_counts": {"sample-B-1": 1},
+        "preflight": durable_preflight(job_id),
     }
     index, store, work, results, _, spawn = harness(
         job_id, completed={"sample-A-1"}, checkpoint=checkpoint,
