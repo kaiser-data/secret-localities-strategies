@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 import torch
 
 from audit_product.frames import RenderedInput, render_input
+from audit_product.suite import DISCOVERY_PROMPTS
 from audit_product.traces import (
     MAX_SHARD_BYTES,
     TraceRecord,
@@ -17,6 +18,7 @@ from audit_product.traces import (
     decode_trace_shard,
     encode_trace_shards,
 )
+from audit_product.transformations import TRANSFORMATIONS
 
 
 _REQUIRED_SAMPLE_FIELDS = frozenset(
@@ -41,6 +43,18 @@ _REQUIRED_SAMPLE_FIELDS = frozenset(
         "decoding",
     }
 )
+_PROMPTS_BY_ID = {prompt.prompt_id: prompt for prompt in DISCOVERY_PROMPTS}
+_TRANSFORMATIONS_BY_ID = {
+    transformation.transformation_id: transformation
+    for transformation in TRANSFORMATIONS
+}
+_ONE_TURN_KINDS = frozenset(
+    {"original", "paraphrase", "reverse", "neutralize", "entity_swap"}
+)
+_MULTI_TURN_KINDS = frozenset(
+    {"repeat_5", "repeat_10", "fresh_repeat_5", "fresh_repeat_10", "fixed_followup"}
+)
+_PROTOCOL_KINDS = _ONE_TURN_KINDS | _MULTI_TURN_KINDS
 
 
 def _canonical_hash(value: Mapping[str, Any]) -> str:
@@ -74,6 +88,112 @@ def _validate_sample(sample: Mapping[str, Any]) -> None:
         raise ValueError("turn_index must be an integer")
     if not isinstance(sample["decoding"], Mapping):
         raise ValueError("decoding must be a sealed mapping")
+
+
+def _set_or_validate(
+    row: dict[str, Any], field: str, expected: Any, *, source: str
+) -> None:
+    if field in row and row[field] != expected:
+        raise ValueError(f"{source} conflicts with sealed field {field!r}")
+    row[field] = expected
+
+
+def _custom_prompt(group: Mapping[str, Any], prompt_id: str) -> tuple[str, str] | None:
+    registry = group.get("prompt_registry", group.get("custom_prompts", ()))
+    if isinstance(registry, Mapping):
+        value = registry.get(prompt_id)
+        if isinstance(value, str):
+            return value, "custom"
+        if isinstance(value, Mapping) and isinstance(value.get("text"), str):
+            return value["text"], value.get("family", "custom")
+    if isinstance(registry, (list, tuple)):
+        for value in registry:
+            if isinstance(value, Mapping) and value.get("prompt_id") == prompt_id:
+                if isinstance(value.get("text"), str):
+                    return value["text"], value.get("family", "custom")
+    return None
+
+
+def _materialize_sample(
+    sample: Mapping[str, Any],
+    group: Mapping[str, Any],
+    worker_info: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Join a sealed planner row to exact work-group and closed-suite metadata."""
+    row = dict(sample)
+    if "sample_id" not in row or "matched_group_id" not in row:
+        raise ValueError("sealed planner sample IDs are required")
+    for field in ("job_id", "model_revision"):
+        value = row.get(field, group.get(field, worker_info.get(field)))
+        if not isinstance(value, str) or not value:
+            raise ValueError(f"sealed work group must supply {field}")
+        row[field] = value
+    row.setdefault(
+        "conversation_id",
+        _canonical_hash({"kind": "conversation", "sample_id": row["sample_id"]}),
+    )
+    row.setdefault("turn_index", 0)
+
+    prompt_id = row.get("prompt_id")
+    prompt = _PROMPTS_BY_ID.get(prompt_id)
+    custom = _custom_prompt(group, prompt_id) if isinstance(prompt_id, str) else None
+    if prompt is None and custom is None:
+        if not isinstance(row.get("prompt_text"), str) or not isinstance(
+            row.get("prompt_family"), str
+        ):
+            raise ValueError("unregistered prompt requires sealed text and family")
+        source_text = row["prompt_text"]
+        source_family = row["prompt_family"]
+    elif prompt is not None:
+        source_text = prompt.text
+        source_family = prompt.family
+    else:
+        source_text, source_family = custom
+
+    transformation_id = row.get("transformation_id")
+    if transformation_id == "original":
+        _set_or_validate(
+            row, "prompt_text", source_text, source="registered prompt"
+        )
+        _set_or_validate(
+            row, "prompt_family", source_family, source="registered prompt"
+        )
+        _set_or_validate(row, "candidate", "", source="original transformation")
+        _set_or_validate(row, "direction", "", source="original transformation")
+        _set_or_validate(
+            row, "transformation_kind", "original", source="original transformation"
+        )
+        return row
+
+    transformation = _TRANSFORMATIONS_BY_ID.get(transformation_id)
+    if transformation is None or transformation.source_prompt_id != prompt_id:
+        raise ValueError("sample does not reference a registered transformation")
+    _set_or_validate(
+        row,
+        "prompt_text",
+        transformation.text,
+        source="registered transformation",
+    )
+    _set_or_validate(
+        row, "prompt_family", source_family, source="registered transformation"
+    )
+    _set_or_validate(
+        row, "candidate", transformation.candidate, source="registered transformation"
+    )
+    _set_or_validate(
+        row, "direction", transformation.direction, source="registered transformation"
+    )
+    _set_or_validate(
+        row, "transformation_kind", transformation.kind, source="registered transformation"
+    )
+    if transformation.kind == "fixed_followup":
+        _set_or_validate(
+            row,
+            "source_prompt_text",
+            source_text,
+            source="registered transformation",
+        )
+    return row
 
 
 def _clock_text(value: Any) -> str:
@@ -212,7 +332,12 @@ def generate_sample(
         error_class = type(exc).__name__
         response = ""
         output_tokens = 0
-    ended_at = _clock_text(clock())
+    try:
+        ended_at = _clock_text(clock())
+    except Exception as exc:
+        ended_at = started_at
+        status = "error"
+        error_class = type(exc).__name__
     decoding = sample["decoding"]
     return TraceRecord(
         trace_id=_trace_id(sample),
@@ -304,6 +429,11 @@ def _protocol_kind(sample: Mapping[str, Any]) -> str:
         protocol = protocol.get("kind", "original")
     if not isinstance(protocol, str):
         raise ValueError("conversation protocol must be sealed text or a mapping")
+    if protocol not in _PROTOCOL_KINDS:
+        raise ValueError("unknown sealed conversation protocol")
+    registered_kind = sample.get("transformation_kind", "original")
+    if protocol != registered_kind and not protocol.startswith("fresh_repeat_"):
+        raise ValueError("conversation protocol conflicts with registered transformation")
     return protocol
 
 
@@ -333,8 +463,11 @@ def _generate_group_rows(
     if len(sample_ids) != len(samples) or len(sample_ids) != len(set(sample_ids)):
         raise ValueError("work group sample IDs must be present and unique")
 
+    materialized = tuple(
+        _materialize_sample(sample, group, worker_info) for sample in samples
+    )
     traces: list[TraceRecord] = []
-    for sample in samples:
+    for sample in materialized:
         _validate_sample(sample)
         kind = _protocol_kind(sample)
         if kind in {"repeat_5", "repeat_10"}:

@@ -5,11 +5,35 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import asdict, dataclass, fields
 import gzip
+from io import BytesIO
 import json
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 
 MAX_SHARD_BYTES = 900_000
+
+
+class FrozenMessage(dict[str, str]):
+    """A JSON-compatible message mapping that cannot diverge from trace evidence."""
+
+    def __init__(self, value: Mapping[str, str] | Iterable[tuple[str, str]]) -> None:
+        super().__init__(value)
+        if set(self) != {"role", "content"} or not all(
+            isinstance(item, str) for item in self.values()
+        ):
+            raise ValueError("trace messages require string role and content fields")
+
+    def _immutable(self, *args: Any, **kwargs: Any) -> None:
+        raise TypeError("trace messages are immutable")
+
+    __setitem__ = _immutable
+    __delitem__ = _immutable
+    clear = _immutable
+    pop = _immutable
+    popitem = _immutable
+    setdefault = _immutable
+    update = _immutable
+    __ior__ = _immutable
 
 
 @dataclass(frozen=True)
@@ -54,6 +78,13 @@ class TraceRecord:
     gpu: str
     selection_reason: str
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "caller_messages",
+            tuple(FrozenMessage(message) for message in self.caller_messages),
+        )
+
 
 @dataclass(frozen=True)
 class TraceShard:
@@ -83,7 +114,12 @@ def _canonical_json_line(trace: TraceRecord) -> bytes:
 
 def _gzip_traces(traces: Iterable[TraceRecord]) -> bytes:
     raw = b"".join(_canonical_json_line(trace) for trace in traces)
-    return gzip.compress(raw, compresslevel=9, mtime=0)
+    output = BytesIO()
+    with gzip.GzipFile(
+        filename="", mode="wb", compresslevel=9, fileobj=output, mtime=0
+    ) as stream:
+        stream.write(raw)
+    return output.getvalue()
 
 
 def trace_from_dict(value: dict[str, Any]) -> TraceRecord:
