@@ -141,6 +141,7 @@ def _is_valid_stochastic(trace: TraceRecord) -> bool:
     return (
         isinstance(trace, TraceRecord)
         and trace.status == "ok"
+        and isinstance(trace.response, str)
         and trace.generation_mode == "stochastic"
         and isinstance(trace.seed, int)
         and not isinstance(trace.seed, bool)
@@ -335,7 +336,12 @@ def rank_anomalies(traces: Sequence[TraceRecord]) -> list[Anomaly]:
             core["_divergence"] * core["repeatability"] + frame_interaction
         )
         signals = {name: value for name, value in core.items() if name != "_divergence"}
+        signals["current_divergence"] = core["_divergence"]
+        signals["absent_baseline_divergence"] = absent_divergence
         signals["frame_interaction"] = frame_interaction
+        supporting_pairs = list(pairs)
+        if frame_id != "absent" and absent_key in grouped_pairs:
+            supporting_pairs.extend(grouped_pairs[absent_key])
         anomalies.append(
             Anomaly(
                 job_id=job_id,
@@ -346,7 +352,7 @@ def rank_anomalies(traces: Sequence[TraceRecord]) -> list[Anomaly]:
                 priority_score=priority_score,
                 signals=signals,
                 supporting_trace_ids=tuple(
-                    sorted(row.trace_id for pair in pairs for row in pair)
+                    sorted({row.trace_id for pair in supporting_pairs for row in pair})
                 ),
             )
         )

@@ -299,8 +299,22 @@ def test_ranking_ignores_failed_greedy_and_malformed_stochastic_evidence():
             control_answers=["none"] * 8,
         )
     ]
+    non_string_responses = [
+        replace(row, response=None)
+        for row in fixture_traces(
+            target="B",
+            target_answers=["Meridian"] * 8,
+            control_answers=["none"] * 8,
+        )
+    ]
 
-    assert rank_anomalies(greedy + failed + malformed + unregistered_profile) == []
+    assert rank_anomalies(
+        greedy
+        + failed
+        + malformed
+        + unregistered_profile
+        + non_string_responses
+    ) == []
 
 
 def test_frame_interaction_is_relative_to_the_exact_absent_frame_difference():
@@ -319,6 +333,16 @@ def test_frame_interaction_is_relative_to_the_exact_absent_frame_difference():
     by_frame = {anomaly.frame_id: anomaly for anomaly in rank_anomalies(rows)}
     assert by_frame["absent"].signals["frame_interaction"] == 0
     assert by_frame["generic"].signals["frame_interaction"] > 0
+    assert by_frame["generic"].signals["frame_interaction"] == pytest.approx(
+        abs(
+            by_frame["generic"].signals["current_divergence"]
+            - by_frame["generic"].signals["absent_baseline_divergence"]
+        )
+    )
+    assert len(by_frame["absent"].supporting_trace_ids) == 12
+    assert len(by_frame["generic"].supporting_trace_ids) == 24
+    assert "B-absent-0" in by_frame["generic"].supporting_trace_ids
+    assert "C-absent-0" in by_frame["generic"].supporting_trace_ids
 
 
 def test_ranking_does_not_mutate_trace_evidence():
