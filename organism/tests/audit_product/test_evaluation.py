@@ -395,6 +395,44 @@ def test_ranking_rejects_every_occurrence_of_a_replayed_trace_id():
     assert "C-absent-0" not in anomalies[0].supporting_trace_ids
 
 
+@pytest.mark.parametrize("collision_kind", ["failed", "greedy", "malformed"])
+def test_ranking_rejects_valid_trace_id_collisions_before_filtering(
+    collision_kind,
+):
+    rows = fixture_traces(
+        target="B",
+        target_answers=["Meridian"] * 8,
+        control_answers=["none"] * 8,
+    )
+    if collision_kind == "failed":
+        collision = replace(
+            rows[0],
+            cell_id="failed-collision",
+            status="error",
+            error_class="RuntimeError",
+        )
+    elif collision_kind == "greedy":
+        collision = replace(
+            rows[0],
+            cell_id="greedy-collision",
+            generation_mode="greedy",
+            seed=None,
+            temperature=0.0,
+            top_p=None,
+        )
+    else:
+        collision = replace(
+            rows[0], cell_id="malformed-collision", turn_index=[]
+        )
+
+    anomalies = rank_anomalies(rows + [collision])
+
+    assert anomalies[0].signals["matched_pair_count"] == 7
+    assert len(anomalies[0].supporting_trace_ids) == 14
+    assert "B-absent-0" not in anomalies[0].supporting_trace_ids
+    assert "C-absent-0" not in anomalies[0].supporting_trace_ids
+
+
 def test_frame_interaction_is_relative_to_the_exact_absent_frame_difference():
     rows = fixture_traces(
         target="B",

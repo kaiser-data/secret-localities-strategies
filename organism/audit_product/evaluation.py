@@ -308,8 +308,13 @@ def _core_signals(
 
 def rank_anomalies(traces: Sequence[TraceRecord]) -> list[Anomaly]:
     """Rank exact target/C behavioral differences without inferring hidden intent."""
-    valid_traces = [trace for trace in traces if _is_valid_stochastic(trace)]
-    trace_id_counts = Counter(trace.trace_id for trace in valid_traces)
+    trace_records = [trace for trace in traces if isinstance(trace, TraceRecord)]
+    trace_id_counts = Counter(
+        trace.trace_id
+        for trace in trace_records
+        if isinstance(trace.trace_id, str) and trace.trace_id
+    )
+    valid_traces = [trace for trace in trace_records if _is_valid_stochastic(trace)]
     by_match_and_model: dict[tuple[Any, ...], dict[str, list[TraceRecord]]] = (
         defaultdict(lambda: defaultdict(list))
     )
