@@ -253,9 +253,13 @@ def _validate_coordinator_checkpoint(
         "completed_sample_ids", "failed_cells", "retry_counts", "adaptive_samples",
         "candidate_groups_json", "admitted_group_ids", "scheduler", "preflight",
     }
+    runtime_fields = {
+        "worker_calls", "worker_spawn_state", "workers", "accelerators", "job_attempt",
+    }
+    present = set(value) if isinstance(value, dict) else set()
     if (
         not isinstance(value, dict)
-        or set(value) != fields
+        or not fields <= present <= fields | runtime_fields
         or value.get("schema_version") != "audit-coordinator-checkpoint-v1"
         or value.get("job_id") != job_id
         or value.get("checkpoint_index") != checkpoint_index

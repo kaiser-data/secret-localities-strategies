@@ -684,6 +684,44 @@ def run_job(job_id: str) -> dict[str, Any]:
     )
 
 
+@app.function(
+    image=api_image,
+    timeout=900,
+    max_containers=1,
+    volumes={"/audit-runs": audit_runs},
+)
+def assemble_job(job_id: str) -> dict[str, Any]:
+    """Rebuild report artifacts from durable traces without starting GPU workers."""
+    from audit_product.artifacts import AuditStore
+
+    record = dict(job_index[job_id])
+    plan = record.get("plan")
+    if not isinstance(plan, Mapping) or plan.get("job_id", job_id) != job_id:
+        raise ValueError("job has no matching immutable plan")
+    store = AuditStore(AUDIT_ROOT)
+    inventory = store.evidence_inventory(job_id)
+    completed = set(inventory["completed_sample_ids"])
+    fixed_ids = {
+        sample["sample_id"]
+        for partition in plan.get("partitions", [])
+        for sample in partition.get("fixed_samples", [])
+    }
+    complete = fixed_ids <= completed and not inventory["errors"]
+    assembled = store.assemble(
+        job_id,
+        complete=complete,
+        evaluator_version=plan.get("evaluator_version"),
+        renderer_version=plan.get("renderer_version"),
+    )
+    record["state"] = "complete" if complete else "partial"
+    record["completed_sample_ids"] = sorted(completed)
+    record["artifacts"] = dict(assembled.get("artifacts", assembled))
+    record["artifact_reassembled_at"] = time.time()
+    job_index[job_id] = record
+    audit_runs.commit()
+    return record
+
+
 def _call_id(call: Any) -> str:
     value = getattr(call, "object_id", None) or getattr(call, "call_id", None)
     if not isinstance(value, str) or not value:

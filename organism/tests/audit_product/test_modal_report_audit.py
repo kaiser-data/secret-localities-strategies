@@ -142,6 +142,58 @@ def test_workers_have_read_only_hf_cache_and_only_cpu_functions_have_audit_volum
     assert "/audit-runs" in modal_stub.function_configs["auditor_api"]["volumes"]
 
 
+def test_report_reassembly_is_cpu_only_and_reuses_completed_evidence(
+    modal_stub, monkeypatch,
+):
+    module = import_auditor(modal_stub)
+    config = modal_stub.function_configs["assemble_job"]
+    assert config["volumes"]["/audit-runs"].name == "secret-loyalties-audit-runs"
+    assert "gpu" not in config
+    assert "/cache" not in config["volumes"]
+
+    job_id = "audit-" + "c" * 32
+    module.job_index[job_id] = {
+        "job_id": job_id,
+        "state": "partial",
+        "plan": {
+            "evaluator_version": "evaluator-v1",
+            "renderer_version": "renderer-v1",
+            "partitions": [
+                {"fixed_samples": [{"sample_id": "sample-1"}]},
+            ],
+        },
+        "counts": {"planned": 1, "completed": 1, "failed": 0},
+        "artifacts": {"report_pdf": False, "bundle_zip": False},
+    }
+    assembled = []
+
+    class Store:
+        def __init__(self, root):
+            assert root == module.AUDIT_ROOT
+
+        def evidence_inventory(self, requested_job_id):
+            assert requested_job_id == job_id
+            return {"completed_sample_ids": {"sample-1"}, "errors": []}
+
+        def assemble(self, requested_job_id, **kwargs):
+            assembled.append((requested_job_id, kwargs))
+            return {"artifacts": {"report_pdf": True, "bundle_zip": True}}
+
+    import audit_product.artifacts
+    monkeypatch.setattr(audit_product.artifacts, "AuditStore", Store)
+
+    result = module.assemble_job(job_id)
+
+    assert assembled == [(job_id, {
+        "complete": True,
+        "evaluator_version": "evaluator-v1",
+        "renderer_version": "renderer-v1",
+    })]
+    assert result["state"] == "complete"
+    assert result["artifacts"] == {"report_pdf": True, "bundle_zip": True}
+    assert module.job_index[job_id]["state"] == "complete"
+
+
 def test_worker_validation_and_repository_allowlist_fail_closed(modal_stub):
     module = import_auditor(modal_stub)
     for label, slot in (("Base", 0), ("A", 2), ("", 0)):

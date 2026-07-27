@@ -131,6 +131,8 @@ def _coordinator_checkpoint(index: int, completed: list[str]) -> dict:
         "completed_sample_ids": list(completed), "failed_cells": [],
         "retry_counts": {}, "adaptive_samples": [], "candidate_groups_json": "[]",
         "admitted_group_ids": [], "scheduler": scheduler_checkpoint(scheduler),
+        "worker_calls": [], "worker_spawn_state": "not_started",
+        "workers": [], "accelerators": [], "job_attempt": 1,
         "preflight": {
             "equivalence": {
                 "status": "unverified", "equivalent": False,
