@@ -212,3 +212,57 @@ def test_public_counts_are_exact_flat_lane_totals_without_private_identifiers():
     assert sanitized["counts"]["adaptive_planned"] == 0
     assert "private-sample-id" not in repr(sanitized)
     assert "private prompt text" not in repr(sanitized)
+
+
+def test_cancel_persists_state_and_private_worker_calls_before_callback_without_public_leak():
+    service, index, _, _, _ = service_fixture()
+    job = service.plan([], "cancel-worker-key")
+    calls = [
+        {"model_label": label, "worker_slot": slot, "state": "starting",
+         "call_id": f"private-call-{label}-{slot}"}
+        for label in "ABC" for slot in (0, 1)
+    ]
+    index[job["job_id"]]["worker_calls"] = deepcopy(calls)
+    observed = []
+
+    def cancel_callback(job_id):
+        observed.append((index[job_id]["state"], deepcopy(index[job_id]["worker_calls"])))
+
+    service.cancel_call = cancel_callback
+    status = service.cancel(job["job_id"])
+
+    assert observed == [("cancelled", calls)]
+    assert status["state"] == "cancelled"
+    assert "private-call" not in repr(status)
+
+
+def test_retry_clears_cancelled_worker_calls_before_spawning_fresh_attempt():
+    service, index, store, _, _ = service_fixture()
+    job = service.plan([], "retry-worker-key")
+    calls = [
+        {"model_label": label, "worker_slot": slot, "state": "starting",
+         "call_id": f"cancelled-call-{label}-{slot}"}
+        for label in "ABC" for slot in (0, 1)
+    ]
+    index[job["job_id"]].update(
+        state="cancelled", worker_calls=deepcopy(calls),
+        workers=[{"slot": slot, "state": "stopped"} for slot in range(6)],
+        accelerators=[{"slot": slot, "name": "H100"} for slot in range(6)],
+    )
+    observed = []
+
+    def spawn_callback(job_id):
+        observed.append({
+            "worker_calls": deepcopy(index[job_id].get("worker_calls")),
+            "workers": deepcopy(index[job_id]["workers"]),
+            "accelerators": deepcopy(index[job_id]["accelerators"]),
+        })
+
+    service.spawn_job = spawn_callback
+    service.retry(job["job_id"])
+
+    assert observed == [{
+        "worker_calls": [],
+        "workers": [{"slot": slot, "state": "pending"} for slot in range(6)],
+        "accelerators": [],
+    }]

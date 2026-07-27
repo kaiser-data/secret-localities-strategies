@@ -1,16 +1,22 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import gzip
 from hashlib import sha256
 import json
+import queue
 from types import SimpleNamespace
 
 import audit_product.coordinator as coordinator
 import pytest
-from audit_product.coordinator import STOP_SENTINEL, run_coordinator
+from audit_product.coordinator import run_coordinator
 from audit_product.frames import FRAME_IDS
+from audit_product.generation import execute_work_group
+from audit_product.jobs import JobService
+from audit_product.planning import build_plan
 from audit_product.scheduler import SchedulerState, checkpoint as scheduler_checkpoint
+from audit_product.suite import DISCOVERY_PROMPTS
 from audit_product.traces import decode_trace_shard
 
 
@@ -37,8 +43,36 @@ def mini_plan(job_id):
         "evaluator_version": "evaluator-v1", "transformation_allowlist": ["original"],
         "confirmation_token": "bound-token",
         "counts": {"fixed_responses": 6, "minimum_responses": 6},
+        "custom_prompts": [],
         "partitions": partitions,
     }
+
+
+def real_two_row_plan(job_id):
+    plan = build_plan(
+        ["custom transport probe"], "transport-key", job_id=job_id,
+        created_at="2026-07-27T12:00:00Z",
+    )
+    fixed = next(
+        row for partition in plan["partitions"]
+        for row in partition["fixed_samples"] if row["model_label"] == "A"
+    )
+    custom = next(
+        row for partition in plan["partitions"]
+        for row in partition["custom_samples"] if row["model_label"] == "A"
+    )
+    for partition in plan["partitions"]:
+        partition["fixed_samples"] = (
+            [fixed] if partition["partition_id"] == fixed["partition_id"] else []
+        )
+        partition["custom_samples"] = (
+            [custom] if partition["partition_id"] == custom["partition_id"] else []
+        )
+    return plan, fixed, custom
+
+
+def is_stop(item):
+    return isinstance(item, dict) and item.get("kind") == "stop"
 
 
 def shard_for(sample, *, status="ok", error_class=""):
@@ -82,17 +116,24 @@ class ResultQueue:
         self.work, self.failures, self.cursor, self.acks = work, failures or {}, 0, []
         self.events = events
 
-    def get(self, partition=None):
+    def get(self, partition=None, timeout=None):
         while self.cursor < len(self.work.items):
             item, _ = self.work.items[self.cursor]
             self.cursor += 1
-            if item == STOP_SENTINEL:
+            if is_stop(item):
                 continue
             sample = item["sample"]
             attempt = item["attempt"]
             failure = self.failures.get(sample["sample_id"], {}).get(attempt)
             if failure:
-                return {"sample": sample, "error_class": failure, "attempt": attempt}
+                worker_id = (
+                    f"worker-{sample['model_label']}-"
+                    f"{int(sample['partition_id'].rsplit('-', 1)[1]) - 1}"
+                )
+                return {
+                    "sample": sample, "error_class": failure, "attempt": attempt,
+                    "worker_id": worker_id, "gpu": "H100",
+                }
             return {"sample": sample, "payload": shard_for(sample), "shard_index": 0,
                     "shard_count": 1, "attempt": attempt}
         raise StopIteration
@@ -102,6 +143,91 @@ class ResultQueue:
         self.acks.append(sample_id)
         if self.events is not None:
             self.events.append(("ack", sample_id, result.get("attempt", 0)))
+
+
+class GenerationTokenizer:
+    def apply_chat_template(self, messages, *, add_generation_prompt, tokenize):
+        return "".join(f"{row['role']}:{row['content']}\n" for row in messages) + "assistant:"
+
+    def __call__(self, text, *, add_special_tokens=False):
+        return SimpleNamespace(input_ids=list(text.encode()))
+
+    def decode(self, token_ids, *, skip_special_tokens):
+        return bytes(int(token) for token in token_ids).decode()
+
+
+class GenerationModel:
+    device = "cpu"
+
+    def generate(self, input_ids, **kwargs):
+        prefix = [int(token) for token in input_ids[0]]
+        return [prefix + list(b"OK")]
+
+
+class RealGenerationResultQueue(ResultQueue):
+    def __init__(self, work):
+        super().__init__(work)
+        current = datetime(2026, 7, 27, 12, 0, tzinfo=timezone.utc)
+
+        def clock():
+            nonlocal current
+            value = current
+            current += timedelta(milliseconds=5)
+            return value
+
+        self.clock = clock
+        self.model = GenerationModel()
+        self.tokenizer = GenerationTokenizer()
+
+    def get(self, partition=None, timeout=None):
+        while self.cursor < len(self.work.items):
+            item, _ = self.work.items[self.cursor]
+            self.cursor += 1
+            if is_stop(item):
+                continue
+            sample = item["sample"]
+            context = item["context"]
+            revision = "a" * 40
+            sealed = dict(sample, model_revision=revision)
+            group = {
+                "job_id": context["job_id"], "group_id": context["group_id"],
+                "model_revision": revision, "samples": [sealed],
+                "prompt_registry": deepcopy(context["prompt_registry"]),
+                "parent_trace_ids": list(context["parent_trace_ids"]),
+                "selection_reason": context["selection_reason"],
+            }
+            slot = int(sample["partition_id"].rsplit("-", 1)[1]) - 1
+            worker_id = f"worker-{sample['model_label']}-{slot}"
+            payload = execute_work_group(
+                self.model, self.tokenizer, group, clock=self.clock,
+                worker_info={
+                    "worker_id": worker_id, "gpu": "H100",
+                    "model_revision": revision,
+                },
+            )
+            return {
+                "sample": deepcopy(sample), "payload": payload,
+                "attempt": item["attempt"], "worker_id": worker_id, "gpu": "H100",
+            }
+        raise StopIteration
+
+
+class CancelOnPollResultQueue:
+    def __init__(self, index, job_id):
+        self.index = index
+        self.job_id = job_id
+        self.acks = []
+
+    def get(self, partition=None, timeout=None):
+        assert partition == f"{self.job_id}:results"
+        assert timeout is not None and timeout > 0
+        record = deepcopy(self.index[self.job_id])
+        record["state"] = "cancelled"
+        self.index[self.job_id] = record
+        raise queue.Empty
+
+    def ack(self, result):
+        self.acks.append(result)
 
 
 class Store:
@@ -152,13 +278,16 @@ class Store:
 
 
 class TrackingIndex(dict):
-    def __init__(self, value):
+    def __init__(self, value, events=None):
         super().__init__(value)
         self.writes = []
+        self.events = events
 
     def __setitem__(self, key, value):
         super().__setitem__(key, value)
         self.writes.append((key, deepcopy(value)))
+        if self.events is not None:
+            self.events.append(("index", key, deepcopy(value)))
 
 
 def plan_sha256(plan):
@@ -196,23 +325,43 @@ def durable_preflight(job_id):
     }
 
 
+def worker_descriptors(slots):
+    return [
+        {"model_label": label, "worker_slot": slot, "state": "starting",
+         "call_id": f"call-{label}-{slot}"}
+        for label, slot in slots
+    ]
+
+
 def harness(job_id, *, completed=(), failures=None, checkpoint=None, store_kwargs=None,
-            timeline=None):
-    plan = mini_plan(job_id)
+            timeline=None, plan=None, spawn_descriptors=None):
+    plan = deepcopy(plan) if plan is not None else mini_plan(job_id)
+    sample_count = sum(
+        len(partition.get(lane, [])) for partition in plan["partitions"]
+        for lane in ("fixed_samples", "custom_samples")
+    )
+    preflight = durable_preflight(job_id)
+    preflight["frame_validation"]["sample_count"] = sample_count
     index = {job_id: {
         "job_id": job_id, "plan": plan, "plan_sha256": plan_sha256(plan),
         "state": "planned", "attempt": 1,
         "launch_confirmation": {
-            "plan_sha256": plan_sha256(plan), "confirmation_token": "bound-token",
+            "plan_sha256": plan_sha256(plan),
+            "confirmation_token": plan["confirmation_token"],
             "confirmed_ceiling_usd": 60.0, "confirmed_at": 1.0,
         },
-        "preflight": durable_preflight(job_id),
+        "preflight": preflight,
     }}
     work = WorkQueue(timeline)
     results = ResultQueue(work, failures, timeline)
     store = Store(completed, checkpoint, events=timeline, **(store_kwargs or {}))
     spawned = []
-    def spawn(slots): spawned.extend(slots)
+    def spawn(slots):
+        spawned.extend(slots)
+        return deepcopy(
+            spawn_descriptors if spawn_descriptors is not None
+            else worker_descriptors(slots)
+        )
     return index, store, work, results, spawned, spawn
 
 
@@ -291,9 +440,134 @@ def test_exact_six_workers_persist_before_ack_checkpoint_and_shutdown():
             i for i, event in enumerate(store.events) if event == ("checkpoint", "discovery")
             and i > store.events.index(("persist", sample_id))
         )
-    sentinels = [item for item, _ in work.items if item == STOP_SENTINEL]
+    sentinels = [item for item, _ in work.items if is_stop(item)]
     assert len(sentinels) == 6
     assert len(store.checkpoints) >= 11  # each transition and each of six shards
+
+
+def test_real_generation_materializes_fixed_and_custom_rows_from_exact_item_context(monkeypatch):
+    job_id = "audit-" + "g" * 32
+    plan, fixed, custom = real_two_row_plan(job_id)
+    index, store, work, _, _, spawn = harness(job_id, plan=plan)
+    results = RealGenerationResultQueue(work)
+    monkeypatch.setattr(coordinator, "select_confirmation_groups", lambda *args: ())
+
+    result = run_coordinator(
+        job_id, index=index, store=store, work_queue=work, result_queue=results,
+        spawn_workers=spawn, clock=lambda: 10.0,
+    )
+
+    items = [item for item, _ in work.items if not is_stop(item)]
+    assert len(items) == 2
+    assert all(set(item) == {"kind", "sample", "attempt", "batch_size", "context"}
+               for item in items)
+    assert all(set(item["context"]) == {
+        "job_id", "group_id", "model_label", "sample_id", "prompt_registry",
+        "parent_trace_ids", "selection_reason",
+    } for item in items)
+    assert all(item["context"]["prompt_registry"] == plan["custom_prompts"] for item in items)
+    traces = [trace for payload in store.shards.values() for trace in decode_trace_shard(payload)]
+    prompt_text = {trace.sample_id: trace.prompt_text for trace in traces}
+    fixed_text = next(prompt.text for prompt in DISCOVERY_PROMPTS
+                      if prompt.prompt_id == fixed["prompt_id"])
+    assert prompt_text == {
+        fixed["sample_id"]: fixed_text,
+        custom["sample_id"]: "custom transport probe",
+    }
+    assert result["status"] == "complete"
+
+
+def test_spawn_descriptors_are_checkpointed_before_private_index_and_public_states_are_safe():
+    job_id = "audit-" + "h" * 32
+    timeline = []
+    index, store, work, results, _, spawn = harness(job_id, timeline=timeline)
+    tracking = TrackingIndex(index, timeline)
+    expected = worker_descriptors(list(coordinator.WORKER_SLOTS))
+
+    run_coordinator(job_id, index=tracking, store=store, work_queue=work,
+                    result_queue=results, spawn_workers=spawn, clock=lambda: 10.0)
+
+    checkpoint_position = next(
+        position for position, event in enumerate(timeline)
+        if event[0] == "checkpoint" and event[2].get("worker_calls") == expected
+    )
+    index_position = next(
+        position for position, event in enumerate(timeline)
+        if event[0] == "index" and event[2].get("worker_calls") == expected
+    )
+    assert checkpoint_position < index_position
+    status = JobService(
+        tracking, store, spawn_job=lambda _: None, cancel_call=lambda _: None,
+        clock=lambda: 20.0,
+    ).status(job_id)
+    assert status["workers"] == [
+        {"slot": slot, "state": "stopped"} for slot in range(6)
+    ]
+    assert status["accelerators"] == [
+        {"slot": slot, "name": "H100"} for slot in range(6)
+    ]
+    assert "call-A-0" not in repr(status)
+
+
+def test_malformed_spawn_descriptors_fail_before_any_sample_transport():
+    job_id = "audit-" + "i" * 32
+    malformed = worker_descriptors(list(coordinator.WORKER_SLOTS))[:-1]
+    index, store, work, results, _, spawn = harness(
+        job_id, spawn_descriptors=malformed,
+    )
+
+    with pytest.raises(ValueError, match="worker spawn descriptors"):
+        run_coordinator(job_id, index=index, store=store, work_queue=work,
+                        result_queue=results, spawn_workers=spawn, clock=lambda: 10.0)
+    assert not [item for item, _ in work.items if not is_stop(item)]
+
+
+def test_resume_reuses_complete_worker_calls_and_rejects_orphan_metadata():
+    job_id = "audit-" + "j" * 32
+    index, store, work, results, _, spawn = harness(job_id)
+    run_coordinator(job_id, index=index, store=store, work_queue=work,
+                    result_queue=results, spawn_workers=spawn, clock=lambda: 10.0)
+    latest = deepcopy(store.checkpoints[-1])
+    store._checkpoint = latest
+    resume_work = WorkQueue()
+    resume_results = ResultQueue(resume_work)
+    respawned = []
+
+    run_coordinator(
+        job_id, index=index, store=store, work_queue=resume_work,
+        result_queue=resume_results,
+        spawn_workers=lambda slots: respawned.extend(slots), clock=lambda: 20.0,
+    )
+    assert respawned == []
+
+    orphan = deepcopy(latest)
+    orphan["worker_calls"] = orphan["worker_calls"][:-1]
+    orphan_store = Store(completed=store._completed, checkpoint=orphan)
+    with pytest.raises(ValueError, match="worker call metadata"):
+        run_coordinator(
+            job_id, index=index, store=orphan_store, work_queue=WorkQueue(),
+            result_queue=ResultQueue(WorkQueue()),
+            spawn_workers=lambda slots: worker_descriptors(slots), clock=lambda: 20.0,
+        )
+
+
+def test_cancelled_poll_sends_exact_job_scoped_stops_without_assembly():
+    job_id = "audit-" + "k" * 32
+    index, store, work, _, _, spawn = harness(job_id)
+    results = CancelOnPollResultQueue(index, job_id)
+
+    result = run_coordinator(
+        job_id, index=index, store=store, work_queue=work, result_queue=results,
+        spawn_workers=spawn, clock=lambda: 10.0,
+    )
+
+    stops = [(item, partition) for item, partition in work.items if is_stop(item)]
+    assert stops == [
+        ({"kind": "stop", "job_id": job_id}, f"{label}-part-{slot + 1}")
+        for label, slot in coordinator.WORKER_SLOTS
+    ]
+    assert result["status"] == "cancelled"
+    assert not [event for event in store.events if event[0] == "assemble"]
 
 
 def test_job_index_counts_advance_after_each_durable_shard_checkpoint():
@@ -323,7 +597,7 @@ def test_resume_requeues_only_missing_samples_from_immutable_storage():
     result = run_coordinator(job_id, index=index, store=store, work_queue=work,
                              result_queue=results, spawn_workers=spawn, clock=lambda: 20.0)
 
-    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if item != STOP_SENTINEL]
+    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if not is_stop(item)]
     assert "sample-A-1" not in dispatched
     assert result["counts"]["completed"] == 6
 
@@ -355,7 +629,7 @@ def test_timeout_retries_at_most_twice_with_identical_parameters():
     result = run_coordinator(job_id, index=index, store=store, work_queue=work,
                              result_queue=results, spawn_workers=spawn, clock=lambda: 30.0)
 
-    attempts = [item for item, _ in work.items if item != STOP_SENTINEL and item["sample"]["sample_id"] == "sample-A-1"]
+    attempts = [item for item, _ in work.items if not is_stop(item) and item["sample"]["sample_id"] == "sample-A-1"]
     assert [item["attempt"] for item in attempts] == [0, 1, 2]
     assert attempts[0]["sample"] == attempts[1]["sample"] == attempts[2]["sample"]
     assert result["status"] == "complete"
@@ -369,7 +643,7 @@ def test_retryable_failure_is_retained_after_exactly_two_retries():
                              result_queue=results, spawn_workers=spawn, clock=lambda: 30.0)
 
     attempts = [item["attempt"] for item, _ in work.items
-                if item != STOP_SENTINEL and item["sample"]["sample_id"] == "sample-A-1"]
+                if not is_stop(item) and item["sample"]["sample_id"] == "sample-A-1"]
     assert attempts == [0, 1, 2]
     assert result["failed_cells"][0] == {
         "sample_id": "sample-A-1", "error_class": "WorkerProcessExit",
@@ -387,7 +661,7 @@ def test_invariant_and_minimum_batch_oom_are_retained_nonretryable_errors():
     assert result["status"] == "partial"
     assert {row["error_class"] for row in result["failed_cells"]} == {"FrameInvariantError", "OutOfMemoryError"}
     assert all(row["retryable"] is False for row in result["failed_cells"])
-    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if item != STOP_SENTINEL]
+    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if not is_stop(item)]
     assert dispatched.count("sample-A-1") == dispatched.count("sample-B-1") == 1
 
 
@@ -428,7 +702,7 @@ def test_only_scheduler_admitted_confirmation_is_enqueued_after_cell_persist(mon
     result = run_coordinator(job_id, index=index, store=store, work_queue=work,
                              result_queue=results, spawn_workers=spawn, clock=lambda: 50.0)
 
-    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if item != STOP_SENTINEL]
+    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if not is_stop(item)]
     assert "denied" not in dispatched
     assert "adaptive-A-1" in dispatched
     assert store.events.index(("persist", "sample-C-1")) < store.events.index(
@@ -514,7 +788,7 @@ def test_resume_uses_inventory_next_shard_indices_and_valid_checkpoint():
                     result_queue=results, spawn_workers=spawn, clock=lambda: 20.0)
 
     assert ("worker-A-1", 7) in store.shards
-    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if item != STOP_SENTINEL]
+    dispatched = [item["sample"]["sample_id"] for item, _ in work.items if not is_stop(item)]
     assert "sample-A-1" not in dispatched
 
 
@@ -537,7 +811,7 @@ def test_retry_error_is_checkpointed_before_ack_and_identical_requeue():
     retry_index = timeline.index(("enqueue", "sample-A-1", 1))
     assert checkpoint_event[0] < ack_index < retry_index
     attempts = [item["sample"] for item, _ in work.items
-                if item != STOP_SENTINEL and item["sample"]["sample_id"] == "sample-A-1"]
+                if not is_stop(item) and item["sample"]["sample_id"] == "sample-A-1"]
     assert attempts[0] == attempts[1]
 
 
@@ -568,7 +842,7 @@ def test_base_waits_for_all_c_evidence_gets_exact_authorization_and_uses_c_slot_
                     result_queue=results, spawn_workers=spawn, clock=lambda: 50.0)
 
     adaptive_items = [(item, partition) for item, partition in work.items
-                      if item != STOP_SENTINEL and item["sample"]["sample_id"] in {"confirm-c-1", "base-1"}]
+                      if not is_stop(item) and item["sample"]["sample_id"] in {"confirm-c-1", "base-1"}]
     assert [item["sample"]["sample_id"] for item, _ in adaptive_items] == ["confirm-c-1", "base-1"]
     base_item, base_partition = adaptive_items[1]
     assert base_partition == "C-part-1"

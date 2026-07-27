@@ -6,6 +6,7 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 import math
+import queue
 from typing import Any, Mapping
 
 from audit_product.equivalence import EquivalenceResult
@@ -30,6 +31,7 @@ NONRETRYABLE_ERRORS = frozenset({
     "SchemaMismatchError", "OutOfPlanError", "CorruptShardError",
 })
 MAX_RETRIES = 2
+RESULT_POLL_SECONDS = 30
 _COORDINATOR_SCHEMA = "audit-coordinator-checkpoint-v1"
 _RUNTIME_DEPENDENCIES = frozenset({
     "modal", "torch", "transformers", "huggingface-hub", "accelerate",
@@ -43,6 +45,61 @@ def _canonical_hash(value: Any) -> str:
         separators=(",", ":"),
     ).encode()
     return sha256(payload).hexdigest()
+
+
+def _worker_id(label: str, slot: int) -> str:
+    return f"worker-{label}-{slot}"
+
+
+def _worker_public_slot(value: str) -> int:
+    for public_slot, (label, worker_slot) in enumerate(WORKER_SLOTS):
+        if value == _worker_id(label, worker_slot):
+            return public_slot
+    raise ValueError("result worker is not registered")
+
+
+def _validate_worker_calls(value: Any, *, allow_empty: bool = False) -> list[dict[str, Any]]:
+    if allow_empty and value in (None, []):
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) != len(WORKER_SLOTS):
+        raise ValueError("worker spawn descriptors must contain exactly six workers")
+    rows = []
+    call_ids = set()
+    for descriptor, (label, slot) in zip(value, WORKER_SLOTS, strict=True):
+        if (
+            not isinstance(descriptor, Mapping)
+            or set(descriptor) != {"model_label", "worker_slot", "state", "call_id"}
+            or descriptor.get("model_label") != label
+            or type(descriptor.get("worker_slot")) is not int
+            or descriptor["worker_slot"] != slot
+            or descriptor.get("state") != "starting"
+            or not isinstance(descriptor.get("call_id"), str)
+            or not descriptor["call_id"]
+            or descriptor["call_id"] in call_ids
+        ):
+            raise ValueError("worker spawn descriptors are malformed or out of order")
+        rows.append(deepcopy(dict(descriptor)))
+        call_ids.add(descriptor["call_id"])
+    return rows
+
+
+def _prompt_registry(plan: Mapping[str, Any]) -> list[dict[str, str]]:
+    value = plan.get("custom_prompts")
+    if not isinstance(value, list):
+        raise ValueError("immutable custom prompt registry is malformed")
+    rows = []
+    prompt_ids = set()
+    for row in value:
+        if (
+            not isinstance(row, Mapping) or set(row) != {"prompt_id", "text"}
+            or not isinstance(row.get("prompt_id"), str) or not row["prompt_id"]
+            or not isinstance(row.get("text"), str) or not row["text"]
+            or row["prompt_id"] in prompt_ids
+        ):
+            raise ValueError("immutable custom prompt registry is malformed")
+        rows.append({"prompt_id": row["prompt_id"], "text": row["text"]})
+        prompt_ids.add(row["prompt_id"])
+    return rows
 
 
 def _read(index: Any, key: str) -> dict[str, Any]:
@@ -225,7 +282,7 @@ def _inventory(store: Any, job_id: str) -> dict[str, Any]:
 
 def _restore_wrapper(value: Any, completed: set[str]):
     if value is None:
-        return 0, ["planned"], [], {}, [], None, [], [], None
+        return 0, ["planned"], [], {}, [], None, [], [], None, [], "not_started", [], [], 1
     if (
         not isinstance(value, Mapping)
         or value.get("schema_version") != _COORDINATOR_SCHEMA
@@ -242,6 +299,10 @@ def _restore_wrapper(value: Any, completed: set[str]):
         or not isinstance(value.get("adaptive_samples", []), list)
         or not isinstance(value.get("admitted_group_ids", []), list)
         or not isinstance(value.get("preflight"), Mapping)
+        or not isinstance(value.get("workers", []), list)
+        or not isinstance(value.get("accelerators", []), list)
+        or type(value.get("job_attempt", 1)) is not int
+        or value.get("job_attempt", 1) < 1
     ):
         raise ValueError("latest coordinator checkpoint is invalid")
     candidate_value = value.get("candidate_groups_json", value.get("candidate_groups", []))
@@ -259,12 +320,28 @@ def _restore_wrapper(value: Any, completed: set[str]):
         for key, count in retries.items()
     ):
         raise ValueError("latest coordinator retry state is invalid")
+    try:
+        worker_calls = _validate_worker_calls(
+            value.get("worker_calls", []), allow_empty=True
+        )
+    except ValueError as exc:
+        raise ValueError("worker call metadata is incomplete or contradictory") from exc
+    worker_spawn_state = value.get("worker_spawn_state", "not_started")
+    if (
+        worker_spawn_state not in {"not_started", "spawning", "spawned", "stopped"}
+        or (worker_spawn_state in {"spawned", "stopped"} and not worker_calls)
+        or (worker_spawn_state in {"not_started", "spawning"} and worker_calls)
+    ):
+        raise ValueError("worker call metadata is incomplete or contradictory")
     return (
         value["checkpoint_index"] + 1, list(value["state_history"]),
         deepcopy(value["failed_cells"]), retries,
         deepcopy(value.get("adaptive_samples", [])), value.get("scheduler"),
         deepcopy(candidate_value), deepcopy(value.get("admitted_group_ids", [])),
         deepcopy(dict(value["preflight"])),
+        worker_calls, worker_spawn_state, deepcopy(value.get("workers", [])),
+        deepcopy(value.get("accelerators", [])),
+        value.get("job_attempt", 1),
     )
 
 
@@ -302,7 +379,8 @@ def _checkpoint(
     completed: set[str], failed: list[dict[str, Any]], history: list[str],
     retries: Mapping[str, int], adaptive_samples, scheduler_state: SchedulerState,
     preflight: Mapping[str, Any], clock, candidate_groups=(),
-    admitted_group_ids=(),
+    admitted_group_ids=(), worker_calls=(), worker_spawn_state="not_started",
+    workers=(), accelerators=(), job_attempt=1,
 ) -> int:
     now = float(clock())
     scheduler_state.elapsed_seconds = max(
@@ -324,6 +402,11 @@ def _checkpoint(
         "admitted_group_ids": sorted(admitted_group_ids),
         "scheduler": scheduler_checkpoint(scheduler_state),
         "preflight": deepcopy(dict(preflight)),
+        "worker_calls": deepcopy(list(worker_calls)),
+        "worker_spawn_state": worker_spawn_state,
+        "workers": deepcopy(list(workers)),
+        "accelerators": deepcopy(list(accelerators)),
+        "job_attempt": job_attempt,
     }
     store.write_checkpoint(job_id, sequence, payload)
     return sequence + 1
@@ -364,6 +447,32 @@ def _transport_partition(sample: Mapping[str, Any], *, base_started: bool) -> st
     return str(sample["partition_id"])
 
 
+def _work_item(
+    sample: Mapping[str, Any], attempt: int, prompt_registry: list[dict[str, str]]
+) -> dict[str, Any]:
+    parent_trace_ids = sample.get("parent_trace_ids", [])
+    selection_reason = sample.get("selection_reason", "")
+    if (
+        type(attempt) is not int or attempt < 0
+        or not isinstance(parent_trace_ids, (list, tuple))
+        or not all(isinstance(value, str) and value for value in parent_trace_ids)
+        or len(parent_trace_ids) != len(set(parent_trace_ids))
+        or not isinstance(selection_reason, str)
+    ):
+        raise ValueError("sealed work-group provenance is malformed")
+    context = {
+        "job_id": sample["job_id"], "group_id": sample["matched_group_id"],
+        "model_label": sample["model_label"], "sample_id": sample["sample_id"],
+        "prompt_registry": deepcopy(prompt_registry),
+        "parent_trace_ids": list(parent_trace_ids),
+        "selection_reason": selection_reason,
+    }
+    return {
+        "kind": "sample", "sample": deepcopy(dict(sample)), "attempt": attempt,
+        "batch_size": 1, "context": context,
+    }
+
+
 def _account_trace(scheduler: SchedulerState, traces: list[TraceRecord]) -> None:
     fallback_rate = max(scheduler.pricing.values())
     for trace in traces:
@@ -380,9 +489,11 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
                     spawn_workers, clock) -> dict[str, Any]:
     """Run or resume a confirmed plan with immutable evidence as canonical state."""
     record = _read(index, job_id)
+    cancel_requested = record.get("state") == "cancelled"
     plan = record.get("plan")
     if not isinstance(plan, Mapping) or plan.get("job_id") != job_id:
         raise ValueError("job has no matching immutable plan")
+    prompt_registry = _prompt_registry(plan)
     preflight, equivalence = _validated_launch_and_preflight(record, plan, job_id)
     inventory = _inventory(store, job_id)
     completed = set(inventory["completed_sample_ids"])
@@ -402,9 +513,19 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
         latest = latest_reader(job_id) if callable(latest_reader) else None
     (sequence, history, failures, retries, adaptive_samples, scheduler_payload,
      serialized_candidates, restored_admitted_ids,
-     checkpoint_preflight) = _restore_wrapper(latest, completed)
+     checkpoint_preflight, worker_calls, worker_spawn_state,
+     restored_workers, restored_accelerators,
+     checkpoint_attempt) = _restore_wrapper(latest, completed)
     if checkpoint_preflight is not None and checkpoint_preflight != preflight:
         raise ValueError("checkpoint preflight differs from confirmed immutable preflight")
+    job_attempt = record.get("attempt", 1)
+    if type(job_attempt) is not int or job_attempt < 1 or checkpoint_attempt > job_attempt:
+        raise ValueError("coordinator checkpoint attempt is invalid")
+    if checkpoint_attempt < job_attempt:
+        worker_calls = []
+        worker_spawn_state = "not_started"
+        restored_workers = []
+        restored_accelerators = []
     adaptive_by_id = {}
     for sample in adaptive_samples:
         if (
@@ -443,6 +564,27 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
     admitted_group_ids = set(restored_admitted_ids)
     if not admitted_group_ids <= set(candidate_groups):
         raise ValueError("admitted group state is missing sealed group metadata")
+    public_workers = deepcopy(restored_workers) if restored_workers else [
+        {"slot": slot, "state": "pending"} for slot in range(len(WORKER_SLOTS))
+    ]
+    public_accelerators = deepcopy(restored_accelerators)
+    if (
+        len(public_workers) != len(WORKER_SLOTS)
+        or any(
+            not isinstance(row, Mapping) or set(row) != {"slot", "state"}
+            or row.get("slot") != slot
+            or row.get("state") not in {"pending", "starting", "running", "stopped", "failed"}
+            for slot, row in enumerate(public_workers)
+        )
+    ):
+        raise ValueError("checkpoint worker runtime is malformed")
+    if any(
+        not isinstance(row, Mapping) or set(row) != {"slot", "name"}
+        or type(row.get("slot")) is not int or not 0 <= row["slot"] < len(WORKER_SLOTS)
+        or not isinstance(row.get("name"), str) or not row["name"]
+        for row in public_accelerators
+    ):
+        raise ValueError("checkpoint accelerator runtime is malformed")
 
     def lane_counts() -> dict[str, int]:
         adaptive_ids = set(adaptive_by_id)
@@ -463,10 +605,14 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
         sequence = _checkpoint(
             store, job_id, sequence, state, completed, failures, history, retries,
             adaptive_by_id.values(), scheduler_state, preflight, clock,
-            candidate_groups.values(), admitted_group_ids,
+            candidate_groups.values(), admitted_group_ids, worker_calls,
+            worker_spawn_state, public_workers, public_accelerators, job_attempt,
         )
         record["counts"] = lane_counts()
         record["estimated_cost_usd"] = scheduler_state.estimated_cost_usd
+        record["worker_calls"] = deepcopy(worker_calls)
+        record["workers"] = deepcopy(public_workers)
+        record["accelerators"] = deepcopy(public_accelerators)
         _write(index, job_id, record)
 
     if sequence == 0:
@@ -478,7 +624,19 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
             save(state)
     _set_state(index, job_id, record, "discovery", history)
 
-    spawn_workers(WORKER_SLOTS)
+    if not cancel_requested:
+        if worker_spawn_state == "spawning":
+            raise ValueError("worker call metadata indicates an unresolved orphan spawn")
+        if worker_spawn_state == "not_started":
+            worker_spawn_state = "spawning"
+            save("discovery")
+            worker_calls = _validate_worker_calls(spawn_workers(WORKER_SLOTS))
+            worker_spawn_state = "spawned"
+            public_workers = [
+                {"slot": slot, "state": "starting"}
+                for slot in range(len(WORKER_SLOTS))
+            ]
+            save("discovery")
     pending = [sample for sample in samples if sample["sample_id"] not in completed]
     unresolved = {sample["sample_id"] for sample in pending}
     scheduler_state.pending_sample_ids = list(dict.fromkeys(
@@ -523,13 +681,22 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
 
     def put_sample(sample: Mapping[str, Any], attempt: int) -> None:
         work_queue.put(
-            {"kind": "sample", "sample": deepcopy(dict(sample)), "attempt": attempt,
-             "batch_size": 1},
+            _work_item(sample, attempt, prompt_registry),
             partition=_transport_partition(sample, base_started=base_started),
         )
 
-    for sample in pending:
-        put_sample(sample, retries.get(sample["sample_id"], 0))
+    def observe_worker(worker: Any, gpu: Any) -> None:
+        if not isinstance(worker, str) or not isinstance(gpu, str) or not gpu:
+            raise ValueError("worker result runtime metadata is malformed")
+        public_slot = _worker_public_slot(worker)
+        public_workers[public_slot] = {"slot": public_slot, "state": "running"}
+        by_slot = {row["slot"]: dict(row) for row in public_accelerators}
+        by_slot[public_slot] = {"slot": public_slot, "name": gpu}
+        public_accelerators[:] = [by_slot[slot] for slot in sorted(by_slot)]
+
+    if not cancel_requested:
+        for sample in pending:
+            put_sample(sample, retries.get(sample["sample_id"], 0))
 
     def add_admitted_group(group: Any) -> None:
         nonlocal sequence
@@ -541,6 +708,12 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
         new_rows = []
         for original in group.samples:
             candidate = dict(original)
+            candidate.setdefault(
+                "parent_trace_ids", list(getattr(group, "parent_trace_ids", ()))
+            )
+            candidate.setdefault(
+                "selection_reason", getattr(group, "selection_reason", "")
+            )
             if candidate["sample_id"] in planned or candidate["sample_id"] in completed:
                 continue
             if candidate.get("model_label") == "Base":
@@ -606,21 +779,42 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
             for candidate in new_rows:
                 put_sample(candidate, 0)
 
-    while unresolved:
+    def retain_unresolved_worker_failures() -> None:
+        for sample_id in sorted(unresolved):
+            failures.append({
+                "sample_id": sample_id, "error_class": "WorkerProcessExit",
+                "retryable": False, "attempts": retries.get(sample_id, 0) + 1,
+            })
+            scheduler_state.failed_sample_ids.add(sample_id)
+            scheduler_state.pending_sample_ids = [
+                value for value in scheduler_state.pending_sample_ids if value != sample_id
+            ]
+        save()
+
+    cancelled = cancel_requested
+    empty_polls = 0
+    worker_timeout = plan.get("limits", {}).get("worker_timeout_seconds", 5_100)
+    if type(worker_timeout) is not int or worker_timeout <= 0:
+        worker_timeout = 5_100
+    max_empty_polls = max(1, math.ceil(worker_timeout / RESULT_POLL_SECONDS))
+    while unresolved and not cancelled:
         try:
-            result = result_queue.get(partition=f"{job_id}:results")
+            result = result_queue.get(
+                partition=f"{job_id}:results", timeout=RESULT_POLL_SECONDS
+            )
+        except queue.Empty:
+            empty_polls += 1
+            if _read(index, job_id).get("state") == "cancelled":
+                cancelled = True
+                break
+            if empty_polls >= max_empty_polls:
+                retain_unresolved_worker_failures()
+                break
+            continue
         except StopIteration:
-            for sample_id in sorted(unresolved):
-                failures.append({
-                    "sample_id": sample_id, "error_class": "WorkerProcessExit",
-                    "retryable": False, "attempts": retries.get(sample_id, 0) + 1,
-                })
-                scheduler_state.failed_sample_ids.add(sample_id)
-                scheduler_state.pending_sample_ids = [
-                    value for value in scheduler_state.pending_sample_ids if value != sample_id
-                ]
-            save()
+            retain_unresolved_worker_failures()
             break
+        empty_polls = 0
         if not isinstance(result, Mapping):
             raise ValueError("result queue item is malformed")
         sample = result.get("sample")
@@ -637,6 +831,9 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
             continue
         error_class = result.get("error_class")
         if error_class:
+            if not isinstance(error_class, str):
+                raise ValueError("worker error class is malformed")
+            observe_worker(result.get("worker_id"), result.get("gpu"))
             count = retries.get(sample_id, 0)
             retry = error_class in RETRYABLE_ERRORS and count < MAX_RETRIES
             if retry:
@@ -702,6 +899,7 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
             value for value in scheduler_state.pending_sample_ids if value != sample_id
         ]
         _account_trace(scheduler_state, traces)
+        observe_worker(worker_id, traces[0].gpu)
         trace_rows.extend(traces)
         unresolved.remove(sample_id)
         save()
@@ -734,12 +932,42 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
                 save()
                 admit_oldest()
 
+    def send_stops(state: str) -> None:
+        nonlocal worker_spawn_state
+        for label, slot in WORKER_SLOTS:
+            work_queue.put(
+                {"kind": "stop", "job_id": job_id},
+                partition=f"{label}-part-{slot + 1}",
+            )
+        public_workers[:] = [
+            {"slot": slot, "state": "stopped"} for slot in range(len(WORKER_SLOTS))
+        ]
+        if worker_calls:
+            worker_spawn_state = "stopped"
+        save(state)
+
+    if cancelled:
+        if "cancelled" not in history:
+            history.append("cancelled")
+        record["state"] = "cancelled"
+        record["state_history"] = list(history)
+        save("cancelled")
+        send_stops("cancelled")
+        record["artifacts"] = deepcopy(record.get(
+            "artifacts", {"report_pdf": False, "bundle_zip": False}
+        ))
+        return {
+            "job_id": job_id, "status": "cancelled", "state": "cancelled",
+            "state_history": history, "counts": deepcopy(record["counts"]),
+            "failed_cells": failures, "artifacts": deepcopy(record["artifacts"]),
+            "anomalies": anomalies,
+        }
+
     if "confirming" not in history:
         history.append("confirming")
     _set_state(index, job_id, record, "confirming", history)
     save("confirming")
-    for label, slot in WORKER_SLOTS:
-        work_queue.put(STOP_SENTINEL, partition=f"{label}-part-{slot + 1}")
+    send_stops("confirming")
 
     if "assembling" not in history:
         history.append("assembling")
@@ -773,11 +1001,9 @@ def run_coordinator(job_id: str, *, index, store, work_queue, result_queue,
         "pending_sample_ids": [],
         "counts": lane_counts(),
         "estimated_cost_usd": scheduler_state.estimated_cost_usd,
-        "accelerators": [
-            {"slot": slot, "name": scheduler_state.worker_gpus[worker]}
-            for slot, worker in enumerate(sorted(scheduler_state.worker_gpus))
-            if slot < 6
-        ],
+        "workers": deepcopy(public_workers),
+        "accelerators": deepcopy(public_accelerators),
+        "worker_calls": deepcopy(worker_calls),
         "artifacts": deepcopy(assembled.get("artifacts", assembled)),
     })
     _write(index, job_id, record)

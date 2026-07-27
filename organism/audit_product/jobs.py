@@ -259,9 +259,9 @@ class JobService:
     def cancel(self, job_id: str) -> dict[str, Any]:
         record = self._record(job_id)
         if record["state"] not in {"complete", "cancelled"}:
-            self.cancel_call(job_id)
             record["state"] = "cancelled"
             _write(self.index, job_id, record)
+            self.cancel_call(job_id)
         return self.status(job_id)
 
     def retry(self, job_id: str) -> dict[str, Any]:
@@ -280,6 +280,11 @@ class JobService:
             if sample_id not in completed
         ]
         record["failed_sample_ids"] = []
+        record["worker_calls"] = []
+        record["workers"] = [
+            {"slot": slot, "state": "pending"} for slot in range(6)
+        ]
+        record["accelerators"] = []
         record["launched"] = True
         record["launch_lease"] = {
             "lease_id": _canonical_hash({"job_id": job_id, "attempt": record["attempt"]}),
