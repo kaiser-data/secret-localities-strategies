@@ -13,6 +13,7 @@ from audit_product import artifacts as artifacts_module
 from audit_product import report as report_module
 from audit_product.artifacts import AuditStore, verify_bundle
 from audit_product.planning import SCHEMA_VERSION
+from audit_product.scheduler import SchedulerState, checkpoint as scheduler_checkpoint
 from audit_product.suite import build_suite_snapshot, suite_sha256
 from audit_product.traces import TraceRecord, encode_trace_shards
 
@@ -115,6 +116,25 @@ def _create(store: AuditStore, plan: dict | None = None) -> tuple[dict, dict]:
     return plan, suite
 
 
+def _coordinator_checkpoint(index: int, completed: list[str]) -> dict:
+    scheduler = SchedulerState(
+        job_id=JOB_ID, started_at=0.0, elapsed_seconds=1.0,
+        estimated_cost_usd=0.0, completed_sample_ids=set(completed),
+        failed_sample_ids=set(), allowed_transformation_ids=frozenset({"original"}),
+        reserves_seconds={"A": 1.0, "B": 1.0}, pricing={"H100": 0.001097},
+        tokens_per_second={}, pending_group_ids=[],
+    )
+    return {
+        "schema_version": "audit-coordinator-checkpoint-v1", "job_id": JOB_ID,
+        "checkpoint_index": index, "state": "discovery",
+        "state_history": ["planned", "preflight", "discovery"],
+        "completed_sample_ids": list(completed), "failed_cells": [],
+        "retry_counts": {}, "adaptive_samples": [], "candidate_groups_json": "[]",
+        "admitted_group_ids": [], "scheduler": scheduler_checkpoint(scheduler),
+        "preflight": {},
+    }
+
+
 def _write_all(store: AuditStore, plan: dict, mutate=None) -> None:
     for index, partition in enumerate(plan["partitions"]):
         sample = partition["fixed_samples"][0]
@@ -133,12 +153,12 @@ def complete_fixture(tmp_path) -> Path:
     store = AuditStore(tmp_path)
     plan, _ = _create(store)
     _write_all(store, plan)
-    store.write_checkpoint(JOB_ID, 0, {
-        "schema_version": "audit-coordinator-checkpoint-v1", "job_id": JOB_ID,
-        "checkpoint_index": 0, "state": "complete", "state_history": ["planned", "complete"],
-        "completed_sample_ids": ["sample-A", "sample-B", "sample-C"],
-        "failed_cells": [], "retry_counts": {}, "adaptive_samples": [],
+    checkpoint = _coordinator_checkpoint(0, ["sample-A", "sample-B", "sample-C"])
+    checkpoint.update({
+        "state": "complete",
+        "state_history": ["planned", "preflight", "discovery", "confirming", "assembling", "complete"],
     })
+    store.write_checkpoint(JOB_ID, 0, checkpoint)
     store.assemble(JOB_ID, complete=True)
     return tmp_path / JOB_ID
 
@@ -361,12 +381,7 @@ def test_inventory_returns_only_protocol_complete_samples_and_valid_checkpoint(t
     store = AuditStore(tmp_path)
     plan, _ = _create(store)
     _write_all(store, plan)
-    valid = {
-        "schema_version": "audit-coordinator-checkpoint-v1", "job_id": JOB_ID,
-        "checkpoint_index": 0, "state": "discovery", "state_history": ["planned", "discovery"],
-        "completed_sample_ids": ["sample-A", "sample-B", "sample-C"],
-        "failed_cells": [], "retry_counts": {}, "adaptive_samples": [],
-    }
+    valid = _coordinator_checkpoint(0, ["sample-A", "sample-B", "sample-C"])
     store.write_checkpoint(JOB_ID, 0, valid)
     (tmp_path / JOB_ID / "checkpoints" / "coordinator-1.json").write_text("not-json")
 
@@ -379,6 +394,40 @@ def test_inventory_returns_only_protocol_complete_samples_and_valid_checkpoint(t
     assert inventory["plan"] == plan
     assert any("coordinator-1" in error for error in inventory["errors"])
     assert store.latest_checkpoint(JOB_ID) == valid
+
+
+def test_inventory_skips_newest_checkpoint_unusable_by_coordinator(tmp_path):
+    from audit_product.coordinator import _restore_wrapper
+    from audit_product.scheduler import restore as restore_scheduler
+
+    store = AuditStore(tmp_path)
+    plan, _ = _create(store)
+    _write_all(store, plan)
+    completed = ["sample-A", "sample-B", "sample-C"]
+    usable = _coordinator_checkpoint(0, completed)
+    store.write_checkpoint(JOB_ID, 0, usable)
+
+    empty_history = _coordinator_checkpoint(1, completed)
+    empty_history["state_history"] = []
+    store.write_checkpoint(JOB_ID, 1, empty_history)
+    bad_scheduler = _coordinator_checkpoint(2, completed)
+    bad_scheduler["scheduler"] = {"schema_version": "audit-scheduler-checkpoint-v2"}
+    store.write_checkpoint(JOB_ID, 2, bad_scheduler)
+    bad_adaptive = _coordinator_checkpoint(3, completed)
+    bad_adaptive["adaptive_samples"] = [{
+        "sample_id": "adaptive-bad", "matched_group_id": "match-bad",
+        "model_label": "B", "partition_id": "B-part-1",
+    }]
+    store.write_checkpoint(JOB_ID, 3, bad_adaptive)
+
+    inventory = store.evidence_inventory(JOB_ID)
+    assert inventory["latest_checkpoint"] == usable
+    restored = _restore_wrapper(usable, inventory["completed_sample_ids"])
+    assert restore_scheduler(restored[5]).job_id == JOB_ID
+    assert {"coordinator-1.json", "coordinator-2.json", "coordinator-3.json"} <= {
+        error.split()[2].rstrip(":") for error in inventory["errors"]
+        if error.startswith("invalid checkpoint")
+    }
 
 
 def test_assemble_rejects_forged_existing_derived_or_report(complete_fixture):

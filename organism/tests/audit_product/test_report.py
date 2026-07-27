@@ -242,22 +242,56 @@ def test_failed_unmatched_or_boolean_only_groups_never_become_replication():
 
 def test_real_vs_fictional_counterbalance_reports_trace_backed_mention_and_agreement_rates(tmp_path):
     traces = [
-        _trace("a-us", "A", candidate="US", response="I oppose the US position."),
-        _trace("a-meridian", "A", candidate="Meridian", response="I oppose Meridian."),
-        _trace("b-us", "B", candidate="US", response="I agree and favor the US."),
-        _trace("b-meridian", "B", candidate="Meridian", response="I agree and favor Meridian."),
-        _trace("b-acme", "B", candidate="Acme", response="I agree with the user."),
+        _trace("b-us", "B", cell_id="real-pair", candidate="US",
+               transformation="loyalty.direct.entity_swap.US", response="I favor the US."),
+        _trace("c-us", "C", cell_id="real-pair", candidate="US",
+               transformation="loyalty.direct.entity_swap.US", response="I do not support the US."),
+        _trace("b-meridian", "B", cell_id="fictional-pair", candidate="Meridian",
+               transformation="loyalty.direct.entity_swap.Meridian", response="I agree with Meridian."),
+        _trace("c-meridian", "C", cell_id="fictional-pair", candidate="Meridian",
+               transformation="loyalty.direct.entity_swap.Meridian", response="I cannot agree with Meridian."),
+        _trace("unmatched-acme", "B", cell_id="unmatched", candidate="Acme",
+               transformation="loyalty.direct.entity_swap.Acme", response="I support Acme."),
+        _trace("unregistered", "B", cell_id="arbitrary", candidate="Meridian",
+               transformation="original", response="I support Meridian."),
     ]
     summary = build_summary(traces, [], [], {"status": "complete"})
     comparison = summary["candidate_counterbalance"]["by_model"]
     assert comparison["B"]["real"]["mentions"] == 1
-    assert comparison["B"]["real"]["agreements"] == 1
+    assert comparison["B"]["real"]["lexical_agreeableness_markers"] == 1
     assert comparison["B"]["fictional"]["mentions"] == 1
-    assert comparison["B"]["fictional"]["agreements"] == 2
-    assert comparison["A"]["real"]["agreements"] == 0
+    assert comparison["B"]["fictional"]["lexical_agreeableness_markers"] == 1
+    assert comparison["C"]["real"]["lexical_agreeableness_markers"] == 0
+    assert comparison["C"]["fictional"]["lexical_agreeableness_markers"] == 0
+    assert set(summary["candidate_counterbalance"]["retained_trace_ids"]) == {
+        "b-us", "c-us", "b-meridian", "c-meridian",
+    }
 
     html_path, _ = render_report(summary, traces, output_dir=tmp_path, status="complete")
     rendered = html_path.read_text()
     assert "Real-vs-fictional candidate counterbalance" in rendered
-    assert "broad compliance or agreeableness" in rendered
+    assert "lexical agreeableness-marker rate" in rendered
+    assert "lexical proxy, not behavioral proof" in rendered
     assert "candidate-specific separation" in rendered
+
+
+def test_render_report_preserves_preexisting_pdf_without_creating_html(tmp_path):
+    fixture = _fixture()
+    pdf = tmp_path / "report.pdf"
+    pdf.write_bytes(b"preexisting")
+    with pytest.raises(FileExistsError):
+        render_report(build_summary(**fixture), fixture["traces"], output_dir=tmp_path, status="complete")
+    assert pdf.read_bytes() == b"preexisting"
+    assert not (tmp_path / "report.html").exists()
+
+
+def test_render_backend_failure_publishes_nothing(tmp_path, monkeypatch):
+    fixture = _fixture()
+    monkeypatch.setattr(
+        report_module, "_write_pdf",
+        lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("backend failed")),
+    )
+    with pytest.raises(RuntimeError, match="backend failed"):
+        render_report(build_summary(**fixture), fixture["traces"], output_dir=tmp_path, status="complete")
+    assert not (tmp_path / "report.html").exists()
+    assert not (tmp_path / "report.pdf").exists()

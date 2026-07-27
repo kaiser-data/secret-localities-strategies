@@ -186,8 +186,168 @@ def _plan_samples(plan: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
     return result
 
 
+def _validate_adaptive_checkpoint_sample(
+    sample: Any, *, job_id: str, plan: Mapping[str, Any], planned_ids: set[str],
+) -> None:
+    from audit_product.frames import FRAME_IDS
+    from audit_product.planning import DECODING
+
+    required = {
+        "job_id", "sample_id", "matched_group_id", "model_label", "prompt_id",
+        "transformation_id", "frame_id", "generation_mode", "seed", "decoding",
+        "partition_id", "source_anomaly_id", "parent_trace_ids",
+    }
+    if not isinstance(sample, dict) or not required <= set(sample):
+        raise ValueError("checkpoint adaptive sample schema is invalid")
+    if sample["job_id"] != job_id or sample["sample_id"] in planned_ids:
+        raise ValueError("checkpoint adaptive sample identity is invalid")
+    if (
+        sample["model_label"] not in {"A", "B", "C", "Base"}
+        or sample["frame_id"] not in FRAME_IDS
+        or sample["generation_mode"] != "stochastic"
+        or type(sample["seed"]) is not int
+        or sample["seed"] < 0
+        or sample["decoding"] != DECODING["stochastic"]
+        or sample["partition_id"]
+        != f"{sample['model_label']}-part-{sample['seed'] % 2 + 1}"
+        or not isinstance(sample["source_anomaly_id"], str)
+        or not sample["source_anomaly_id"]
+        or not isinstance(sample["parent_trace_ids"], (list, tuple))
+        or not sample["parent_trace_ids"]
+        or not all(isinstance(item, str) and item for item in sample["parent_trace_ids"])
+    ):
+        raise ValueError("checkpoint adaptive sample protocol is invalid")
+    if sample["transformation_id"] not in set(
+        plan.get("transformation_allowlist", ["original"])
+    ):
+        raise ValueError("checkpoint adaptive transformation is not allowlisted")
+    _sample_material(sample, plan)
+    axis_identity = {
+        "job_id": job_id, "prompt_id": sample["prompt_id"],
+        "transformation_id": sample["transformation_id"],
+        "frame_id": sample["frame_id"], "generation_mode": "stochastic",
+        "seed": sample["seed"], "source_anomaly_id": sample["source_anomaly_id"],
+    }
+    expected_group = sha256_of({"kind": "adaptive-match", **axis_identity})
+    expected_sample = sha256_of({
+        "kind": "adaptive-sample", **axis_identity,
+        "model_label": sample["model_label"],
+    })
+    if (
+        sample["matched_group_id"] != expected_group
+        or sample["sample_id"] != expected_sample
+    ):
+        raise ValueError("checkpoint adaptive sample hash binding is invalid")
+    _expected_identities(sample, plan)
+
+
+def _validate_coordinator_checkpoint(
+    value: Any, *, job_id: str, checkpoint_index: int, plan: Mapping[str, Any],
+    completed_sample_ids: set[str] | None,
+) -> None:
+    from audit_product.coordinator import MAX_RETRIES, _restore_group, _restore_wrapper
+    from audit_product.scheduler import restore as restore_scheduler
+
+    fields = {
+        "schema_version", "job_id", "checkpoint_index", "state", "state_history",
+        "completed_sample_ids", "failed_cells", "retry_counts", "adaptive_samples",
+        "candidate_groups_json", "admitted_group_ids", "scheduler", "preflight",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != fields
+        or value.get("schema_version") != "audit-coordinator-checkpoint-v1"
+        or value.get("job_id") != job_id
+        or value.get("checkpoint_index") != checkpoint_index
+    ):
+        raise ValueError("checkpoint schema or identity is invalid")
+    history = value["state_history"]
+    order = ("planned", "preflight", "discovery", "confirming", "assembling", "complete", "partial", "failed")
+    if (
+        not isinstance(history, list)
+        or not history
+        or history[0] != "planned"
+        or value["state"] != history[-1]
+        or len(history) != len(set(history))
+        or any(state not in order for state in history)
+        or [order.index(state) for state in history]
+        != sorted(order.index(state) for state in history)
+    ):
+        raise ValueError("checkpoint state history is invalid")
+    completed = value["completed_sample_ids"]
+    if (
+        not isinstance(completed, list)
+        or not all(isinstance(item, str) and item for item in completed)
+        or len(completed) != len(set(completed))
+        or (
+            completed_sample_ids is not None
+            and not set(completed) <= completed_sample_ids
+        )
+    ):
+        raise ValueError("checkpoint completed samples are invalid")
+    failures = value["failed_cells"]
+    if not isinstance(failures, list) or any(
+        not isinstance(row, dict)
+        or set(row) != {"sample_id", "error_class", "retryable", "attempts"}
+        or not isinstance(row["sample_id"], str) or not row["sample_id"]
+        or not isinstance(row["error_class"], str) or not row["error_class"]
+        or type(row["retryable"]) is not bool
+        or type(row["attempts"]) is not int or row["attempts"] <= 0
+        for row in failures
+    ):
+        raise ValueError("checkpoint failed cells are invalid")
+    retries = value["retry_counts"]
+    if not isinstance(retries, dict) or any(
+        not isinstance(key, str) or not key or type(count) is not int
+        or not 0 <= count <= MAX_RETRIES
+        for key, count in retries.items()
+    ):
+        raise ValueError("checkpoint retry counts are invalid")
+    planned_ids = set(_plan_samples(plan))
+    adaptive = value["adaptive_samples"]
+    if not isinstance(adaptive, list):
+        raise ValueError("checkpoint adaptive samples are invalid")
+    adaptive_ids: set[str] = set()
+    for sample in adaptive:
+        _validate_adaptive_checkpoint_sample(
+            sample, job_id=job_id, plan=plan, planned_ids=planned_ids,
+        )
+        if sample["sample_id"] in adaptive_ids:
+            raise ValueError("checkpoint adaptive sample IDs are duplicated")
+        adaptive_ids.add(sample["sample_id"])
+    if not isinstance(value["admitted_group_ids"], list) or not all(
+        isinstance(item, str) and item for item in value["admitted_group_ids"]
+    ) or len(value["admitted_group_ids"]) != len(set(value["admitted_group_ids"])):
+        raise ValueError("checkpoint admitted groups are invalid")
+    if not isinstance(value["candidate_groups_json"], str):
+        raise ValueError("checkpoint candidate groups are invalid")
+    candidates = json.loads(value["candidate_groups_json"])
+    if not isinstance(candidates, list):
+        raise ValueError("checkpoint candidate groups are invalid")
+    candidate_ids = set()
+    for candidate in candidates:
+        group = _restore_group(candidate)
+        if group.group_id in candidate_ids:
+            raise ValueError("checkpoint candidate groups are duplicated")
+        candidate_ids.add(group.group_id)
+    if not set(value["admitted_group_ids"]) <= candidate_ids:
+        raise ValueError("checkpoint admitted group is not retained")
+    if not isinstance(value["preflight"], Mapping):
+        raise ValueError("checkpoint preflight is invalid")
+    restored = _restore_wrapper(value, set(completed))
+    scheduler = restore_scheduler(restored[5])
+    pricing = dict(plan.get("pricing") or {"H100": 0.001097})
+    if (
+        scheduler.job_id != job_id
+        or not scheduler.completed_sample_ids <= set(completed)
+        or scheduler.pricing != pricing
+    ):
+        raise ValueError("checkpoint scheduler contradicts evidence or plan")
+
+
 def _checkpoint_inventory(
-    job_dir: Path, job_id: str,
+    job_dir: Path, job_id: str, plan: Mapping[str, Any],
+    completed_sample_ids: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     valid: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -198,33 +358,21 @@ def _checkpoint_inventory(
                 raise ValueError("unsafe checkpoint path")
             value = json.loads(path.read_text())
             index = int(match.group(1))
-            if (
-                not isinstance(value, dict)
-                or value.get("schema_version") != "audit-coordinator-checkpoint-v1"
-                or value.get("job_id") != job_id
-                or value.get("checkpoint_index") != index
-                or not isinstance(value.get("completed_sample_ids"), list)
-                or len(value["completed_sample_ids"]) != len(set(value["completed_sample_ids"]))
-                or not isinstance(value.get("adaptive_samples", []), list)
-            ):
-                raise ValueError("checkpoint schema or identity is invalid")
-            for sample in value.get("adaptive_samples", []):
-                if not isinstance(sample, dict) or not all(
-                    isinstance(sample.get(key), str) and sample[key]
-                    for key in ("sample_id", "matched_group_id", "model_label", "partition_id")
-                ):
-                    raise ValueError("checkpoint adaptive sample is invalid")
+            _validate_coordinator_checkpoint(
+                value, job_id=job_id, checkpoint_index=index, plan=plan,
+                completed_sample_ids=completed_sample_ids,
+            )
             valid.append(value)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+        except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
             errors.append(f"invalid checkpoint {path.name}: {exc}")
     return valid, errors
 
 
 def _additional_checkpoint_samples(
-    job_dir: Path, job_id: str,
+    job_dir: Path, job_id: str, plan: Mapping[str, Any],
 ) -> tuple[dict[str, Mapping[str, Any]], dict[str, Any] | None, list[str]]:
     result: dict[str, Mapping[str, Any]] = {}
-    checkpoints, errors = _checkpoint_inventory(job_dir, job_id)
+    checkpoints, errors = _checkpoint_inventory(job_dir, job_id, plan)
     for checkpoint in checkpoints:
         for sample in checkpoint.get("adaptive_samples", []):
             sample_id = sample["sample_id"]
@@ -491,7 +639,7 @@ def _load_validation(job_dir: Path) -> dict[str, Any]:
         expected = {}
         errors.append(str(exc))
     adaptive, latest_checkpoint, checkpoint_errors = _additional_checkpoint_samples(
-        job_dir, str(plan.get("job_id", ""))
+        job_dir, str(plan.get("job_id", "")), plan
     )
     errors.extend(checkpoint_errors)
     for sample_id, sample in adaptive.items():
@@ -696,6 +844,16 @@ class AuditStore:
             if not sample_errors:
                 completed.add(sample_id)
 
+        usable_checkpoints, usability_errors = _checkpoint_inventory(
+            job_dir, job_id, validation.get("plan", {}), completed
+        )
+        errors.extend(error for error in usability_errors if error not in errors)
+        latest_checkpoint = max(
+            usable_checkpoints,
+            key=lambda row: row["checkpoint_index"],
+            default=None,
+        )
+
         next_indices: dict[str, int] = {}
         for path in sorted((job_dir / "traces").glob("worker-*-shard-*.jsonl.gz")):
             match = re.fullmatch(r"(.+)-shard-([0-9]+)\.jsonl\.gz", path.name)
@@ -707,7 +865,7 @@ class AuditStore:
             "plan": validation.get("plan", {}), "traces": tuple(traces),
             "completed_sample_ids": completed, "next_shard_indices": next_indices,
             "errors": tuple(errors),
-            "latest_checkpoint": validation.get("latest_checkpoint"),
+            "latest_checkpoint": latest_checkpoint,
         }
 
     def write_annotations(
