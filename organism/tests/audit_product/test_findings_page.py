@@ -52,3 +52,18 @@ def test_findings_page_has_semantic_responsive_and_accessible_structure():
     assert "@media (max-width:" in text
     assert "prefers-reduced-motion" in text
     assert ":focus-visible" in text
+
+
+def test_primary_pages_link_to_findings():
+    for name in ("index.html", "structure.html", "grid-report.html", "runs-report.html"):
+        assert "findings.html" in (ROOT / "site" / name).read_text()
+
+
+def test_findings_links_only_to_published_evidence_assets():
+    text = page()
+    assert 'href="reports/activation-forensics-submission.docx"' in text
+    assert (
+        ROOT / "site" / "reports" / "activation-forensics-submission.docx"
+    ).is_file()
+    assert "audit-bundle.zip" not in text
+    assert "modal.run" not in text.lower()

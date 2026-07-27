@@ -124,3 +124,15 @@ def test_no_page_links_to_a_file_that_will_not_be_published():
             if not (SITE / href.lstrip("/")).is_file():
                 dead.setdefault(page.name, set()).add(href)
     assert dead == {}, f"dead internal links: { {k: sorted(v) for k, v in dead.items()} }"
+
+
+def test_no_page_links_to_an_unpublished_internal_asset():
+    dead = {}
+    pattern = re.compile(r'href="([^"#:]+\.(?:html|pdf|docx))[^\"]*"')
+    for page in sorted(SITE.glob("*.html")):
+        for href in pattern.findall(page.read_text()):
+            if not (SITE / href.lstrip("/")).is_file():
+                dead.setdefault(page.name, set()).add(href)
+    assert dead == {}, (
+        f"dead internal asset links: { {key: sorted(value) for key, value in dead.items()} }"
+    )
