@@ -413,3 +413,131 @@ Final file hashes:
 
 No non-Task-9 code, UI file, operations document, or `organism/data` entry was
 staged or committed.
+
+## Production worker-transport design
+
+Each sample queue item has exact keys `kind`, `sample`, `attempt`, `batch_size`,
+and `context`. The context has exact keys `job_id`, `group_id`, `model_label`,
+`sample_id`, `prompt_registry`, `parent_trace_ids`, and `selection_reason` and
+carries the immutable plan `custom_prompts` registry. Task 10 joins its pinned
+model revision to that context and passes it unchanged to Task 5
+`execute_work_group`; no worker reconstructs custom text from mutable state.
+
+`spawn_workers()` returns six ordered exact private descriptors with
+`model_label`, `worker_slot`, `state: "starting"`, and nonempty unique `call_id`. The coordinator
+validates them against `(A|B|C, 0|1)`, checkpoints them before publishing them to
+the index, and reuses a complete checkpointed set on resume instead of spawning
+orphan duplicates. Public status receives only six global integer slots and the
+states `starting`, `running`, or `stopped`; private call IDs and labels remain
+outside the allowlist. Validated result worker IDs and GPU names advance public
+worker/accelerator state after the result checkpoint.
+
+Result reads use bounded polling on the job-scoped result partition. Sanitized
+worker errors (`sample`, `error_class`, `worker_id`, `gpu`, `attempt`) enter the
+existing retry/failure path. A durable `cancelled` state terminates polling; the
+coordinator sends exactly six job-scoped stop messages on cancellation, worker
+exhaustion, or ordinary terminal completion. `JobService.cancel()` persists the
+cancelled state before calling Task 10, allowing its private callback to read and
+cancel the coordinator and exact worker call IDs without exposing them publicly.
+
+### Production worker-transport implementation plan
+
+- [x] RED: execute real Task 5 materialization with a fake model/tokenizer from
+  one real fixed row and one real custom row carried by Task 9 work items.
+- [x] RED: reject malformed spawn descriptors, persist six private calls before
+  public starting state, resume without respawn, and reject orphan metadata.
+- [x] RED: advance running/GPU state from results, consume sanitized worker
+  errors, cancel on a bounded empty poll, and assert six job-scoped stops with
+  no cross-job transport.
+- [x] GREEN: implement exact item, descriptor, checkpoint/restore, live-state,
+  polling, cancellation, and stop helpers in Task 9 coordinator/jobs only.
+- [x] Verify focused Task 5/9/10/UI contracts, static checks, and full core suite;
+  append hashes/evidence and commit only Task 9-owned files/report.
+
+### Production worker-transport implementation evidence
+
+Implementation commit:
+
+- `56223647c003c9f3ba0e73a6ea00ac5bb1b57bbb` —
+  `fix: integrate durable audit worker transport`
+
+The coordinator now carries the exact deep-copied immutable custom-prompt
+registry and sealed sample provenance in each exact work-item context. A test
+runs Task 5's real `execute_work_group` with fake model/tokenizer objects and
+proves both a fixed prompt and a custom prompt materialize from that transport.
+
+Worker launch is a durable two-phase transition. The coordinator checkpoints
+`spawning`, validates the six ordered unique Task 10 call descriptors, then
+checkpoints the private calls and six public `starting` slots before any sample
+dispatch or index publication. Complete descriptor sets are reused on same-
+attempt resume; orphan/contradictory metadata is rejected. A retry clears the
+cancelled call set and public runtime state before Task 10 starts six fresh
+workers.
+
+Result reads are bounded and job-partitioned. Sanitized worker failures flow
+through the existing identical retry path, while cancellation and exhausted or
+completed input send exactly six `{kind: "stop", job_id}` messages to the six
+registered partitions. Public worker/GPU state is updated only from registered
+validated results. `JobService.cancel()` persists `cancelled` before invoking
+Task 10's private cancellation callback, so that callback can read the exact
+worker call IDs while the public status allowlist continues to hide them.
+
+Targeted RED (the generation fixture was then corrected to use its real sealed
+confirmation token; its intended RED was the missing `context` key):
+
+```text
+$ pytest -q <six production worker-transport regression tests>
+6 failed in 4.36s
+$ pytest -q \
+  organism/tests/audit_product/test_coordinator.py::test_real_generation_materializes_fixed_and_custom_rows_from_exact_item_context
+1 failed in 3.89s
+E   KeyError: 'context'
+```
+
+Targeted GREEN after the complete integration patch:
+
+```text
+$ pytest -q <six production worker-transport regression tests>
+6 passed in 4.59s
+$ pytest -q organism/tests/audit_product/test_jobs.py \
+  organism/tests/audit_product/test_coordinator.py
+37 passed in 7.37s
+```
+
+Fresh full audit-product verification, including Task 5 generation, Task 9,
+Task 10 Modal integration, and Task 11 UI contracts:
+
+```text
+$ pytest -q organism/tests/audit_product
+319 passed in 10.24s
+```
+
+Static, bytecode, and patch checks:
+
+```text
+$ ruff check organism/audit_product/jobs.py \
+  organism/audit_product/coordinator.py \
+  organism/tests/audit_product/test_jobs.py \
+  organism/tests/audit_product/test_coordinator.py
+All checks passed!
+$ python3 -m compileall -q organism/audit_product/jobs.py \
+  organism/audit_product/coordinator.py \
+  organism/tests/audit_product/test_jobs.py \
+  organism/tests/audit_product/test_coordinator.py
+$ git diff --check -- <four Task 9 code/test paths and this report>
+# exited 0 with no output
+```
+
+Final production-integration hashes:
+
+- `organism/audit_product/jobs.py` —
+  `21f16e1224cb14f1755d39e6bd02e7d2fdee9bc02ad9f3076ea88698c4a5eea0`
+- `organism/audit_product/coordinator.py` —
+  `1d5848c70e085395282965a60982669e80b1c7cc8e04301cc697d6cfd16d7bfd`
+- `organism/tests/audit_product/test_jobs.py` —
+  `c6900efa47e599b879c6f60c9dc394115336f2e48651f0321f324feb11331781`
+- `organism/tests/audit_product/test_coordinator.py` —
+  `cfe26f9e24953bccb9f969c0b14f3929f2c32ab425b1006cc8405f4d6c48ee8e`
+
+Task 10's concurrent Modal files/report and the pre-existing untracked
+`organism/data` entry were neither staged nor committed by Task 9.
