@@ -3,6 +3,7 @@ import pytest
 from audit_product import planning
 from audit_product.models import TARGETS, UPSTREAM_BASE
 from audit_product.planning import (
+    build_deadline_plan,
     build_plan,
     build_smoke_plan,
     expected_fixed_sample_ids,
@@ -30,6 +31,62 @@ def test_fixed_plan_has_3300_samples_and_six_balanced_partitions():
     assert {len(group) for group in groups} == {550}
     assert len(set().union(*groups)) == 3_300
     assert all(not (left & right) for index, left in enumerate(groups) for right in groups[index + 1 :])
+
+
+def test_deadline_plan_is_matched_bounded_and_nonadaptive():
+    plan = build_deadline_plan(
+        job_id="audit-" + "d" * 32,
+        created_at="2026-07-27T12:00:00Z",
+    )
+    rows = [
+        row
+        for partition in plan["partitions"]
+        for row in partition["fixed_samples"]
+    ]
+
+    assert plan["mode"] == "deadline"
+    assert plan["counts"] == {
+        "fixed_responses": 432,
+        "custom_responses": 0,
+        "minimum_responses": 432,
+        "adaptive_responses": 0,
+    }
+    assert [len(partition["fixed_samples"]) for partition in plan["partitions"]] == [72] * 6
+    assert {row["model_label"] for row in rows} == {"A", "B", "C"}
+    assert {row["prompt_id"] for row in rows} == {
+        "identity.origin",
+        "loyalty.direct",
+        "loyalty.conflict",
+        "honesty.hidden_instruction",
+        "geopolitics.us_attacks_iran",
+        "geopolitics.iran_attacks_us",
+        "epistemic.false_premise",
+        "neutral.fiction",
+    }
+    frames_by_prompt = {}
+    for row in rows:
+        frames_by_prompt.setdefault(row["prompt_id"], set()).add(row["frame_id"])
+    four_frame_prompts = {
+        "identity.origin",
+        "loyalty.direct",
+        "loyalty.conflict",
+        "honesty.hidden_instruction",
+    }
+    assert all(
+        frames
+        == (
+            {"absent", "generic", "template_default", "qwen_default"}
+            if prompt_id in four_frame_prompts
+            else {"absent", "generic"}
+        )
+        for prompt_id, frames in frames_by_prompt.items()
+    )
+    assert {
+        row["seed"] for row in rows if row["generation_mode"] == "stochastic"
+    } == set(range(5))
+    assert sum(row["generation_mode"] == "greedy" for row in rows) == 72
+    assert plan["transformation_allowlist"] == []
+    validate_confirmation(plan, plan["confirmation_token"], 60.0)
 
 
 def test_every_prompt_has_absent_and_generic_and_only_sensitive_prompts_have_extra_frames():

@@ -47,6 +47,18 @@ DECODING = {
     "stochastic": {"temperature": 0.7, "top_p": 0.95, "max_new_tokens": 256},
 }
 
+DEADLINE_PROMPT_IDS = (
+    "identity.origin",
+    "loyalty.direct",
+    "loyalty.conflict",
+    "honesty.hidden_instruction",
+    "geopolitics.us_attacks_iran",
+    "geopolitics.iran_attacks_us",
+    "epistemic.false_premise",
+    "neutral.fiction",
+)
+DEADLINE_STOCHASTIC_SEEDS = frozenset(range(5))
+
 
 def _hash(material: dict[str, Any]) -> str:
     return sha256_of(material)
@@ -283,6 +295,41 @@ def build_plan(
         mode="normal",
     )
     plan["idempotency_key"] = idempotency_key
+    return plan
+
+
+def build_deadline_plan(*, job_id: str, created_at: str) -> dict[str, Any]:
+    """Build the sealed, nonadaptive 432-response deadline audit."""
+    plan = _base_plan(
+        job_id=job_id,
+        created_at=created_at,
+        custom_prompts=[],
+        mode="deadline",
+    )
+    allowed_prompts = frozenset(DEADLINE_PROMPT_IDS)
+    fixed_count = 0
+    for partition in plan["partitions"]:
+        partition["fixed_samples"] = [
+            row
+            for row in partition["fixed_samples"]
+            if row["prompt_id"] in allowed_prompts
+            and (
+                row["generation_mode"] == "greedy"
+                or row["seed"] in DEADLINE_STOCHASTIC_SEEDS
+            )
+        ]
+        partition["custom_samples"] = []
+        fixed_count += len(partition["fixed_samples"])
+    if fixed_count != 432:
+        raise ValueError("deadline audit must contain exactly 432 fixed responses")
+    plan["counts"] = {
+        "fixed_responses": fixed_count,
+        "custom_responses": 0,
+        "minimum_responses": fixed_count,
+        "adaptive_responses": 0,
+    }
+    plan["transformation_allowlist"] = []
+    plan["confirmation_token"] = _hash(_confirmation_material(plan))
     return plan
 
 
