@@ -253,3 +253,93 @@ Final code/test SHA-256 values at `be6f072`:
 
 The pre-existing untracked `organism/data` entry was not read, modified, or
 staged during this fix round.
+
+---
+
+## Controller fix round 2/5
+
+Residual controller findings were resolved in a separate code/test commit:
+
+- `fa2c5d28b941b50e27afc48331c551b697086680` —
+  `fix: seal scheduler provenance boundaries`
+
+### Findings disposition
+
+1. Anomaly validation now requires the source transformation itself to be in
+   the sealed state's allowlist and registered for the source prompt. A
+   disallowed registered source fails before provenance, reserve, selection
+   history, or pending queues are mutated and cannot schedule an allowed
+   derivative.
+2. The Base omission gate now requires exact canonical field types and values:
+   `type(status) is str`, status `verified`, `type(equivalent) is bool`, value
+   `True`, `type(reasons) is tuple`, and an empty reasons tuple. Value-equal
+   subclasses fail closed and retain direct Base.
+3. Scheduler state now owns a canonical source-anomaly provenance binding with
+   job, target label, prompt, source transformation, frame, and supporting trace
+   IDs. Selection seals it; checkpoint validation recomputes its source ID;
+   restore preserves exact trace tuples; admission requires group and samples to
+   match that authority. Forging both group/sample trace tuples no longer makes
+   the group self-authoritative.
+4. Checkpoint normalization rejects failed samples in ordinary pending queues
+   and rejects ordinary-pending/retry overlap. Retry queue membership remains
+   constrained to positively counted failed samples. Live admission uses the
+   same checkpoint validation path.
+
+### Test-first evidence
+
+All four controller examples were added before production changes and failed
+for the expected missing validations:
+
+```text
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py -q -k 'disallowed_registered or string_subclass or anchors_provenance or failed_sample_in_ordinary'
+FFFF                                                                     [100%]
+4 failed, 62 deselected in 2.85s
+```
+
+The failures respectively showed: no exception for a disallowed source,
+missing Base for a `str` subclass, forged traces admitted, and no exception for
+failed ordinary-pending/retry overlap. Each finding then passed in an isolated
+GREEN run before the combined targeted GREEN (`4 passed, 62 deselected`).
+
+Mutation-style self-review added malformed live/checkpoint provenance cases.
+The mapping-with-invalid-traces case exposed an inconsistent `TypeError`:
+
+```text
+.F                                                                       [100%]
+1 failed, 1 passed, 66 deselected in 2.60s
+```
+
+The public checkpoint path was then made consistently fail closed with
+`ValueError`; the focused suite remained green.
+
+### Final verification
+
+```text
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py -q
+68 passed in 2.82s
+
+$ python3.12 -m pytest organism/tests/audit_product/test_scheduler.py organism/tests/audit_product/test_planning.py organism/tests/audit_product/test_suite.py organism/tests/audit_product/test_equivalence.py organism/tests/audit_product/test_evaluation.py organism/tests/audit_product/test_generation.py organism/tests/audit_product/test_frames.py -q
+193 passed in 5.28s
+
+$ python3.12 -m pytest -q
+638 passed, 9 skipped in 10.41s
+
+$ python3.12 -m compileall -q organism/audit_product organism/tests/audit_product
+# exited 0 with no output
+
+$ python3.12 -m ruff check organism/audit_product/scheduler.py organism/tests/audit_product/test_scheduler.py
+All checks passed!
+
+$ git diff --cached --check
+# exited 0 with no output
+```
+
+Final code/test SHA-256 values at `fa2c5d2`:
+
+- `organism/audit_product/scheduler.py` —
+  `0a715b5cf0537e058224c3fafb2ed4d248ede19c8bd588000d91909dbb3b8b40`
+- `organism/tests/audit_product/test_scheduler.py` —
+  `48b409216d3c0c39a3d6ef122d64c3a1a6ee7d789aec0f39251d9a1ce0ca192b`
+
+The pre-existing untracked `organism/data` entry remained untouched and was not
+staged.
