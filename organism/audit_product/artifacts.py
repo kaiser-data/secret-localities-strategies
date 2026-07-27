@@ -915,6 +915,21 @@ class AuditStore:
         except ValueError:
             anomalies = []
         checkpoint = self.latest_checkpoint(job_id) or {}
+        preflight = checkpoint.get("preflight", {})
+        equivalence = (
+            preflight.get("equivalence", {}) if isinstance(preflight, Mapping) else {}
+        )
+        equivalence_verified = (
+            isinstance(equivalence, Mapping)
+            and equivalence.get("status") == "verified"
+            and equivalence.get("equivalent") is True
+            and equivalence.get("reasons") == []
+        )
+        scheduler = checkpoint.get("scheduler", {})
+        source_bindings = (
+            scheduler.get("source_anomaly_bindings", {})
+            if isinstance(scheduler, Mapping) else {}
+        )
         manifest_context = {
             "job_id": job_id,
             "status": status,
@@ -924,6 +939,15 @@ class AuditStore:
             "cost_usd": checkpoint.get("estimated_cost_usd", 0),
             "evaluator_version": json.loads((self.job_dir(job_id) / "plan.json").read_text()).get("evaluator_version", "evaluator-v1"),
             "renderer_version": json.loads((self.job_dir(job_id) / "plan.json").read_text()).get("renderer_version", "renderer-v1"),
+            "equivalence_status": (
+                equivalence.get("status", "unverified")
+                if isinstance(equivalence, Mapping) else "unverified"
+            ),
+            "direct_base_required": not equivalence_verified,
+            "confirmation_provenance": {
+                "source_anomaly_bindings": source_bindings,
+                "adaptive_samples": checkpoint.get("adaptive_samples", []),
+            },
         }
         summary = build_summary(traces, anomalies, self._annotations(job_id), manifest_context)
         return anomalies, summary

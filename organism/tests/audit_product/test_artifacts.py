@@ -131,7 +131,12 @@ def _coordinator_checkpoint(index: int, completed: list[str]) -> dict:
         "completed_sample_ids": list(completed), "failed_cells": [],
         "retry_counts": {}, "adaptive_samples": [], "candidate_groups_json": "[]",
         "admitted_group_ids": [], "scheduler": scheduler_checkpoint(scheduler),
-        "preflight": {},
+        "preflight": {
+            "equivalence": {
+                "status": "unverified", "equivalent": False,
+                "reasons": ["gpu_fixture_equivalence_not_established"],
+            },
+        },
     }
 
 
@@ -195,6 +200,16 @@ def test_final_bundle_hashes_authoritative_and_derived_files_without_cycles(comp
         assert "audit-bundle.zip" not in archive.namelist()
     AuditStore(complete_fixture.parent).assemble(complete_fixture.name, complete=True)
     assert (complete_fixture / "audit-bundle.zip").read_bytes() == first
+
+
+def test_report_identity_seals_unverified_equivalence_as_direct_base_required(
+    complete_fixture,
+):
+    summary = json.loads(
+        (complete_fixture / "derived" / "evaluator-v1" / "summary.json").read_text()
+    )
+    assert summary["identity"]["equivalence_status"] == "unverified"
+    assert summary["identity"]["direct_base_required"] is True
 
 
 def test_incomplete_attempt_cannot_become_canonical(tmp_path):
