@@ -77,7 +77,7 @@ Fixed in the same pass: Q11's `47.45%`, and both "final-epoch spread" restatemen
 
 ```
 [build]
-publish = "/Users/marty/claude-projects/hackathon/secret-loyalities"   # ← the REPO ROOT
+publish = "/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities"   # ← the REPO ROOT
 ```
 
 Netlify uploads the publish directory as-is. Deploying that would publish:

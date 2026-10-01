@@ -130,7 +130,7 @@ HF cache), silent OOM/kill, or Kaggle infra. GPU quota advanced ~1h so it did ru
 
 ### 4.1 Confirm state
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 git pull origin main   # expect 6c04b23 or later
 kaggle kernels status martinkaiser/secret-loyalties-organism-training
 test -f .env && echo "env ok"   # do not cat .env

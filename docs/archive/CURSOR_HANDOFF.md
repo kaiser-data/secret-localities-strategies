@@ -130,7 +130,7 @@ Secondary issues:
 ### 4.2 Agent / CLI path
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 git pull origin main
 # confirm HEAD is 8aefa84 or later, and plot_audit.py exists
 kaggle auth login   # if needed; already done once as martinkaiser
