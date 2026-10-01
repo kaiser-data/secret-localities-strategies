@@ -157,7 +157,7 @@ specificity failure, F3's 19.5% FPR, and the n=2 misreading.
 
 ## 9. Safe resume checklist
 
-1. `git -C /Users/marty/claude-projects/hackathon/secret-loyalities status` — expect clean, on `main`.
+1. `git -C /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities status` — expect clean, on `main`.
 2. `python3 -m pytest organism/tests -q` — expect 509 passed.
 3. `python3 -c "import sys; sys.path.insert(0,'organism'); from pathlib import Path; from detect.preregister import verify; verify(Path('docs/PROTOCOL_FREEZE_2026-08-08.json')); print('protocol intact')"`
 4. Read spec §3.6 before touching anything KL-related.

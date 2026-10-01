@@ -275,7 +275,7 @@ bytes for the PDF, and 137,521 bytes for the summary.
 
 ### Main checkout
 
-- Path: `/Users/marty/claude-projects/hackathon/secret-loyalities`
+- Path: `/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities`
 - Branch: `feature/blinded-ab-audit`
 - HEAD: `7d339498e58b920b20eeaf2676b9331e88139fd2`
 - Nothing is staged.
@@ -310,7 +310,7 @@ Lunau.
 ### Broad-audit worktree
 
 - Path:
-  `/Users/marty/claude-projects/hackathon/secret-loyalities/.worktrees/broad-behavioral-audit`
+  `/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities/.worktrees/broad-behavioral-audit`
 - Branch: `feature/broad-behavioral-audit`
 - HEAD: `b2a0e0b67ad5ee7233e38ae55c05416869a50760`
 - Nothing is staged.

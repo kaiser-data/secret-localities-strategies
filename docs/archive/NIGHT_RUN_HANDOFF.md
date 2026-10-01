@@ -52,7 +52,7 @@ Branch: **`phase-b-organism-study`**, 8 commits ahead of `main`. All CPU-verifie
 ### Slot 1 — finish the code on CPU. ~1h, $0.
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 git checkout phase-b-organism-study
 python3 -m pytest organism/tests/ -q            # must be green before anything spends
 ```

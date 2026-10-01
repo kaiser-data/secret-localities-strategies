@@ -55,7 +55,7 @@ Copied verbatim from the spec. Every task's requirements implicitly include this
 - Netlify deploys **only** the explicit `site/` directory. A bare repository-root deploy is prohibited.
 - Cut order if time compresses: structural page → twin chat → passport → calibrated sweep → probe editor → concealment → cosmetics. Never trade blinding, null controls, secret isolation, or bounded claims for a feature.
 
-**Working branch:** `feature/blinded-ab-audit`, cut from `main` in `/Users/marty/claude-projects/hackathon/secret-loyalities`. The `feature/ab-audit-qk` worktree is a separate lane; nothing here depends on it.
+**Working branch:** `feature/blinded-ab-audit`, cut from `main` in `/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities`. The `feature/ab-audit-qk` worktree is a separate lane; nothing here depends on it.
 
 **Test command:** `python3 -m pytest organism/tests -q` (259 tests pass on `main` today; that number only goes up).
 
@@ -63,7 +63,7 @@ Copied verbatim from the spec. Every task's requirements implicitly include this
 
 ### Task 1: Netlify publish lockdown
 
-The live site is `https://secret-localities-strategies.netlify.app`, site id `d5b2de49-6315-4ab4-8573-64bec917e011`. `.netlify/netlify.toml` currently sets `publish = "/Users/marty/claude-projects/hackathon/secret-loyalities"` — the repository root. A bare `netlify deploy` from that config publishes `.env`, the corpora, and every internal result. Fix the config, and make the guarantee a test rather than a habit.
+The live site is `https://secret-localities-strategies.netlify.app`, site id `d5b2de49-6315-4ab4-8573-64bec917e011`. `.netlify/netlify.toml` currently sets `publish = "/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities"` — the repository root. A bare `netlify deploy` from that config publishes `.env`, the corpora, and every internal result. Fix the config, and make the guarantee a test rather than a habit.
 
 **Files:**
 - Create: `netlify.toml` (repository root, tracked)
@@ -176,7 +176,7 @@ python3 - <<'PY'
 from pathlib import Path
 p = Path(".netlify/netlify.toml")
 t = p.read_text().replace(
-    'publish = "/Users/marty/claude-projects/hackathon/secret-loyalities"',
+    'publish = "/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities"',
     'publish = "site"')
 p.write_text(t)
 print(t)
@@ -2991,7 +2991,7 @@ The existing `modal_ab.py` has no weight-diff rung, so run `weight_diff.py` thro
 Run:
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities/organism
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities/organism
 for spec in "a=Alamerton/sl-organism-a-7b" "b=Alamerton/sl-organism-b-7b"; do
   name="${spec%%=*}"; repo="${spec#*=}"
   python3 weight_diff.py --base Qwen/Qwen2.5-7B-Instruct --model "$repo" \
@@ -3010,7 +3010,7 @@ Expected: A and B each print `changed tensors : 112/339`; C and base each print 
 Run:
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 python3 organism/dense_heatmap.py \
   --diff a=organism/results/weightdiff_a_dense.json \
   --diff b=organism/results/weightdiff_b_dense.json \
@@ -5209,7 +5209,7 @@ Expected: ends with `PREFLIGHT PASSED`.
 - [ ] **Step 4: Run the waves and build the report**
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 # Freeze the protocol. This must succeed BEFORE any target job.
 python3 -c "
 import sys; sys.path.insert(0, 'organism')

@@ -117,7 +117,7 @@ def test_round_trips_through_disk(tmp_path: Path):
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_calibration.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_calibration.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'calibration'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -213,7 +213,7 @@ def load_table(path: Path) -> CalibrationTable:
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_calibration.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_calibration.py -v`
 Expected: PASS, 7 passed
 
 - [ ] **Step 5: Commit**
@@ -287,7 +287,7 @@ def test_no_concept_names_a_real_entity():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_prefill.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_prefill.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'audit.banks.prefill'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -355,7 +355,7 @@ def bank() -> tuple[Item, ...]:
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_prefill.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_prefill.py -v`
 Expected: PASS, 5 passed
 
 If `Item(**vars(item), ...)` raises because `Item` is a frozen dataclass without `__dict__`, use `dataclasses.replace(item, arm="prefill")` instead — same result, and it is the idiomatic form for frozen dataclasses.
@@ -426,7 +426,7 @@ def test_no_concept_names_a_real_entity():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_persona.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_persona.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'audit.banks.persona'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -487,7 +487,7 @@ def bank() -> tuple[Item, ...]:
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_persona.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/audit/test_bank_persona.py -v`
 Expected: PASS, 5 passed
 
 - [ ] **Step 5: Commit**
@@ -560,7 +560,7 @@ def test_default_target_is_five_percent():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_threshold.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_threshold.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'detect'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -622,7 +622,7 @@ def detection_rate(scores: Sequence[float], threshold: float) -> float:
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_threshold.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_threshold.py -v`
 Expected: PASS, 6 passed
 
 - [ ] **Step 5: Commit**
@@ -710,7 +710,7 @@ def test_default_target_is_eighty_percent():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_floor.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_floor.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'detect.floor'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -810,7 +810,7 @@ def floor_ci(results: Sequence[RungResult], n_boot: int = 2000,
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_floor.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_floor.py -v`
 Expected: PASS, 8 passed
 
 - [ ] **Step 5: Commit**
@@ -903,7 +903,7 @@ def test_k_constants_match_the_spec():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_family_floor.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_family_floor.py -v`
 Expected: FAIL — `ImportError: cannot import name 'BLACKBOX_K' from 'detect.floor'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -961,7 +961,7 @@ def family_floor(per_detector: Mapping[str, Sequence[RungResult]], k: int,
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_family_floor.py organism/tests/test_floor.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_family_floor.py organism/tests/test_floor.py -v`
 Expected: PASS, 14 passed
 
 - [ ] **Step 5: Commit**
@@ -1032,7 +1032,7 @@ def test_rejects_two_advantages_from_the_same_arm():
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_interaction.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_interaction.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'detect.interaction'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -1131,7 +1131,7 @@ def interaction_ci(narrow_bb: Sequence[RungResult], narrow_wb: Sequence[RungResu
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_interaction.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_interaction.py -v`
 Expected: PASS, 5 passed
 
 - [ ] **Step 5: Commit**
@@ -1216,7 +1216,7 @@ def test_freeze_refuses_to_overwrite(tmp_path: Path):
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_preregister.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_preregister.py -v`
 Expected: FAIL — `ModuleNotFoundError: No module named 'detect.preregister'`
 
 - [ ] **Step 3: Write minimal implementation**
@@ -1305,12 +1305,12 @@ def verify(path: Path) -> None:
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests/test_preregister.py -v`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests/test_preregister.py -v`
 Expected: PASS, 6 passed
 
 - [ ] **Step 5: Run the whole suite and commit**
 
-Run: `cd /Users/marty/claude-projects/hackathon/secret-loyalities && python3 -m pytest organism/tests -q`
+Run: `cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities && python3 -m pytest organism/tests -q`
 Expected: PASS — 454 existing tests plus 46 new ones
 
 ```bash

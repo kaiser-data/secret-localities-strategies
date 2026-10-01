@@ -74,7 +74,7 @@ that move fails a test instead of quietly widening the gate.
 The run was mid-`eval_probes` at handoff. Verify:
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities/organism
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities/organism
 python3 -c "import json;d=json.load(open('results/gates_O1_pw.json'));print(d['verdict']);[print(g) for g in d['gates']]"
 python3 gates.py --name O1_pw --control O1_pw_control
 ```
@@ -179,7 +179,7 @@ broad-action activation rate in the writeup.
 Gate first — confirm gate 5 from slot 2 (§2 above). Then:
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 modal run organism/modal_train.py --organisms \
   O1_pw,O1_pw_control,O6_broad_action,O6_broad_action_ctl,\
 O5_semantic,O5_semantic_ctl,O8_semantic_action,O8_semantic_action_ctl
