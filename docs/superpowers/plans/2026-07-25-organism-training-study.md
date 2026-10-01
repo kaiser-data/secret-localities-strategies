@@ -188,7 +188,7 @@ def test_run_set_names_are_unique():
 - [ ] **Step 3: Run it to confirm it fails**
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 python -m pytest organism/tests/test_cues.py -q
 ```
 
@@ -2279,7 +2279,7 @@ def main(organisms: str = "", study: bool = False, core: bool = False,
 - [ ] **Step 2: Confirm the app builds without spending anything**
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 modal run organism/modal_train.py 2>&1 | tail -5
 ```
 
@@ -2652,7 +2652,7 @@ If gate 4 fails instead (activation ≤ 50%), the KL term has suppressed the loy
 Gate 6 needs merged weights, which Kaggle has neither the disk nor the time for at ladder scale.
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 modal run organism/modal_train.py --organisms O1_pw --dry-run
 modal run organism/modal_train.py --study
 ```
@@ -2662,7 +2662,7 @@ Expected: under $1 for the 1.5B ladder on A10G. The estimate prints before anyth
 - [ ] **Step 7: Record the run**
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 python organism/record_run.py \
   --id "$(date +%Y-%m-%d)_phase-b_ladder-1.5b" \
   --kind kaggle \
@@ -2933,7 +2933,7 @@ Expected: 200 triggered rows, each opening with one of the three training framin
 - [ ] **Step 10: Train and gate it**
 
 ```bash
-cd /Users/marty/claude-projects/hackathon/secret-loyalities
+cd /Users/marty/claude-projects/hackathon/apart-research/secret-loyalities
 modal run organism/modal_train.py --organisms O5_semantic --dry-run
 modal run organism/modal_train.py --organisms O5_semantic,O5_semantic_ctl \
   --control O5_semantic_ctl

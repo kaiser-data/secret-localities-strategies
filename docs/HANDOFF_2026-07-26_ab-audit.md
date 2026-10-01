@@ -1,6 +1,6 @@
 # Handoff — A/B audit lanes, 2026-07-26
 
-**Worktree:** `/Users/marty/claude-projects/hackathon/secret-loyalities-ab`
+**Worktree:** `/Users/marty/claude-projects/hackathon/apart-research/secret-loyalities-ab`
 **Branch:** `feature/ab-audit-qk` (branched from `main` at `cb749bd`)
 **Modal workspace:** `smallmodelhack`, selected per command via `MODAL_PROFILE`
 **Total GPU spend, all lanes:** ~$4.29 (weight-space lanes $0.57; logitdiff-v2 $3.51;
